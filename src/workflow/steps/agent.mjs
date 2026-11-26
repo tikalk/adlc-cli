@@ -248,22 +248,25 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
   if (question.valid) {
     const pauseCount = priorPauseCount(context, config) + 1;
     if (pauseCount > MAX_QUESTION_PAUSES) {
+      await emitStepTranscript(context, config, { ...output, pause_count: pauseCount });
       return new StepResult({
         status: StepStatus.FAILED,
         error: `Agent step ${rid(config)}: blocked: question budget exhausted (max ${MAX_QUESTION_PAUSES} pauses per step per run).`,
         output: { ...output, pause_count: pauseCount },
       });
     }
+    const pausedOutput = {
+      ...output,
+      kind: "question",
+      answer_input: `answer_${config.id}`,
+      payload: question.payload,
+      head_sha: currentHeadSha(context.projectRoot) ?? "unknown",
+      pause_count: pauseCount,
+    };
+    await emitStepTranscript(context, config, pausedOutput);
     return new StepResult({
       status: StepStatus.PAUSED,
-      output: {
-        ...output,
-        kind: "question",
-        answer_input: `answer_${config.id}`,
-        payload: question.payload,
-        head_sha: currentHeadSha(context.projectRoot) ?? "unknown",
-        pause_count: pauseCount,
-      },
+      output: pausedOutput,
     });
   }
   if (question.present) {

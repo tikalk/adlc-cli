@@ -285,9 +285,13 @@ export function finalizeTrace(runDir, state, { sampleRate } = {}) {
         manifest.retention_class = "full-sampled";
         manifest.trace_pruned = false;
       } else {
-        manifest.retention_class = "manifest-only";
+        // ADR-548 trimmed supersedes later sampling: keep already-captured
+        // transcript legs, only prune the event stream.
         manifest.trace_pruned = true;
         rmSync(paths.events, { force: true });
+        if (manifest.retention_class !== "trimmed") {
+          manifest.retention_class = "manifest-only";
+        }
       }
     } else {
       manifest.retention_class = "full";
