@@ -642,3 +642,11 @@ test("buildRunCommand threads opencode --session (I1)", async () => {
   assert.notEqual(idx, -1);
   assert.equal(args[idx + 1], "r1-s1");
 });
+
+test("redactSecrets stays linear on long letter runs", async () => {
+  const { redactSecrets } = await import("../src/workflow/redact.mjs");
+  const big = "y".repeat(2 * 1024 * 1024);
+  const t0 = Date.now();
+  redactSecrets(big);
+  assert.ok(Date.now() - t0 < 1000, "2MB single-letter redact under 1s");
+});

@@ -445,6 +445,8 @@ export async function recordStepTranscript(runDir, stepId, { stdout = "", sessio
       return { ok: true, skipped: true, reason: "stdout-write-failed" };
     }
     // Session leg: failures write an empty file, never fail the step.
+    // Size check BEFORE redaction: the URL-credentials regex cost grows with
+    // input length, so cap raw text first (stdout leg already does this).
     let rows = [];
     if (typeof sessionDump === "function") {
       try {
@@ -452,6 +454,26 @@ export async function recordStepTranscript(runDir, stepId, { stdout = "", sessio
       } catch {
         rows = [];
       }
+    }
+    try {
+      let rawLen = 0;
+      for (const row of rows) {
+        const texts =
+          row && typeof row === "object" && "text" in row
+            ? [row.text]
+            : extractAssistantTexts(row);
+        for (const x of texts) {
+          if (typeof x === "string" && x) {
+            rawLen += Buffer.byteLength(x, "utf-8");
+            if (rawLen > TRANSCRIPT_MAX_FILE_BYTES) {
+              markTrimmed(runDir);
+              return { ok: true, skipped: true, capped: true, reason: "session-cap" };
+            }
+          }
+        }
+      }
+    } catch {
+      return { ok: true, skipped: true, reason: "session-write-failed" };
     }
     let sessionText = "";
     try {

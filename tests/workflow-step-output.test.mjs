@@ -123,6 +123,8 @@ test("O1: agent steps see ADLC_RUN_ID, ADLC_STEP_ID, ADLC_STEP_OUTPUT, ADLC_ISSU
   assert.deepEqual(seen, {
     ADLC_RUN_ID: "r26",
     ADLC_STEP_ID: "intent",
+    // Per-step transcript session (opencode-only): runId-stepId minted id.
+    ADLC_AGENT_SESSION_ID: "r26-intent",
     ADLC_STEP_OUTPUT: OUT_PATH(dir),
     ADLC_STEP_QUESTION: join(dir, ".adlc", "workflows", "runs", "r26", "questions", "intent.json"),
     // Gate payload dir (ADR-515, adlc-workspace#164); no gate ahead, so no

@@ -22,6 +22,7 @@ import { dumpAgentSession, recordStepTranscript } from "../trace.mjs";
 // have no session flag — sessionDump stays unset, session leg stays empty
 // and unindexed, stdout-only (never fails the run).
 export function stepSessionId({ runId, stepId, sessionId } = {}) {
+  if (sessionId === null) return null;
   if (typeof sessionId === "string" && sessionId !== "") return sessionId;
   if (typeof runId === "string" && typeof stepId === "string" && SAFE_ID.test(runId) && SAFE_ID.test(stepId)) {
     return `${runId}-${stepId}`;
@@ -34,8 +35,8 @@ export async function captureStepTranscript({ projectRoot, runId, stepId, stdout
     if (!projectRoot || !runId || !stepId) return { ok: true, skipped: true, reason: "bad-ids" };
     if (!SAFE_ID.test(runId) || !SAFE_ID.test(stepId)) return { ok: true, skipped: true, reason: "bad-ids" };
     const runDir = join(projectRoot, ".adlc", "workflows", "runs", runId);
-    const resolvedSessionId = stepSessionId({ runId, stepId, sessionId })
-      ?? (typeof process.env.ADLC_AGENT_SESSION_ID === "string" && process.env.ADLC_AGENT_SESSION_ID !== "" ? process.env.ADLC_AGENT_SESSION_ID : null);
+    const resolvedSessionId = sessionId === null ? null : (stepSessionId({ runId, stepId, sessionId })
+      ?? (typeof process.env.ADLC_AGENT_SESSION_ID === "string" && process.env.ADLC_AGENT_SESSION_ID !== "" ? process.env.ADLC_AGENT_SESSION_ID : null));
     const dump =
       typeof sessionDump === "function"
         ? sessionDump.length > 0 ? (async () => sessionDump(resolvedSessionId)) : sessionDump
@@ -499,12 +500,21 @@ async function emitStepTranscript(context, config, output) {
     const stepId = typeof config.id === "string" ? config.id : null;
     const runId = typeof context.runId === "string" ? context.runId : null;
     if (!stepId || !runId || !context.projectRoot) return;
+    // Session dump is opencode-only: only pass a sessionId when the step ran
+    // an agent whose profile has a sessionFlag, else skip the sqlite lookup.
+    const agentKey = config.integration ?? context.defaultIntegration ?? null;
+    let hasSessionFlag = false;
+    try {
+      hasSessionFlag = Boolean(agentKey && getRunProfile(agentKey).sessionFlag);
+    } catch {
+      hasSessionFlag = false;
+    }
     await captureStepTranscript({
       projectRoot: context.projectRoot,
       runId,
       stepId,
       stdout: output?.stdout ?? "",
-      sessionId: stepSessionId({ runId, stepId }),
+      sessionId: hasSessionFlag ? stepSessionId({ runId, stepId }) : null,
     });
   } catch {}
 }
