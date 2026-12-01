@@ -16,17 +16,33 @@ import { currentHeadSha } from "../gate-context.mjs";
 import { redactSecrets } from "../redact.mjs";
 import { dumpAgentSession, recordStepTranscript } from "../trace.mjs";
 
-export async function captureStepTranscript({ projectRoot, runId, stepId, stdout, sessionDump } = {}) {
+// I1: session identity for the step. Opencode-only: runAgentStep mints a
+// per-step id (runId-stepId) and passes it as `opencode run --session`, so
+// the post-step dump reads back this step's own agent session. Other agents
+// have no session flag — sessionDump stays unset, session leg stays empty
+// and unindexed, stdout-only (never fails the run).
+export function stepSessionId({ runId, stepId, sessionId } = {}) {
+  if (typeof sessionId === "string" && sessionId !== "") return sessionId;
+  if (typeof runId === "string" && typeof stepId === "string" && SAFE_ID.test(runId) && SAFE_ID.test(stepId)) {
+    return `${runId}-${stepId}`;
+  }
+  return null;
+}
+
+export async function captureStepTranscript({ projectRoot, runId, stepId, stdout, sessionDump, sessionId } = {}) {
   try {
-    if (!projectRoot || !runId || !stepId) return { ok: true, skipped: true };
+    if (!projectRoot || !runId || !stepId) return { ok: true, skipped: true, reason: "bad-ids" };
+    if (!SAFE_ID.test(runId) || !SAFE_ID.test(stepId)) return { ok: true, skipped: true, reason: "bad-ids" };
     const runDir = join(projectRoot, ".adlc", "workflows", "runs", runId);
+    const resolvedSessionId = stepSessionId({ runId, stepId, sessionId })
+      ?? (typeof process.env.ADLC_AGENT_SESSION_ID === "string" && process.env.ADLC_AGENT_SESSION_ID !== "" ? process.env.ADLC_AGENT_SESSION_ID : null);
     const dump =
       typeof sessionDump === "function"
-        ? sessionDump
-        : async () => dumpAgentSession(process.env.ADLC_AGENT_SESSION_ID ?? null);
+        ? sessionDump.length > 0 ? (async () => sessionDump(resolvedSessionId)) : sessionDump
+        : resolvedSessionId ? (async () => dumpAgentSession(resolvedSessionId)) : null;
     return await recordStepTranscript(runDir, stepId, { stdout: stdout ?? "", sessionDump: dump });
   } catch {
-    return { ok: true, skipped: true };
+    return { ok: true, skipped: true, reason: "capture-failed" };
   }
 }
 
@@ -114,11 +130,16 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
 
   let taskHandle;
   try {
+    // I1: per-step session for the transcript dump (opencode-only). Minted
+    // from run+step ids so the post-step dump reads this step's own session.
+    const agentSessionId = stepSessionId({ runId: context.runId, stepId: config.id });
+    if (agentSessionId && profile.sessionFlag) runEnv.ADLC_AGENT_SESSION_ID = agentSessionId;
     taskHandle = runTask({
       profile,
       prompt,
       model,
       mode,
+      sessionId: profile.sessionFlag ? agentSessionId : undefined,
       cwd: context.projectRoot || process.cwd(),
       env: runEnv,
       onLine: (line) => {
@@ -483,6 +504,7 @@ async function emitStepTranscript(context, config, output) {
       runId,
       stepId,
       stdout: output?.stdout ?? "",
+      sessionId: stepSessionId({ runId, stepId }),
     });
   } catch {}
 }

@@ -282,7 +282,10 @@ export function finalizeTrace(runDir, state, { sampleRate } = {}) {
     if (status === RunStatus.COMPLETED) {
       const rate = sampleRate ?? successSampleRate();
       if (sampledIn(manifest.run_id, rate)) {
-        manifest.retention_class = "full-sampled";
+        // Trimmed is terminal (ADR-548): sampling must not erase the cap signal.
+        if (manifest.retention_class !== "trimmed") {
+          manifest.retention_class = "full-sampled";
+        }
         manifest.trace_pruned = false;
       } else {
         // ADR-548 trimmed supersedes later sampling: keep already-captured
@@ -369,7 +372,7 @@ function defaultSessionQuery(dbPath, sessionId) {
   const resolved =
     dbPath ??
     join(homedir() ?? "~", ".local", "share", "opencode", "opencode.db");
-  const sql = `SELECT data FROM session_message WHERE session_id = '${String(sessionId).replace(/'/g, "''")}' AND type = 'assistant' ORDER BY seq ASC LIMIT 4000`;
+  const sql = `SELECT data FROM session_message WHERE session_id = '${String(sessionId).replace(/'/g, "''")}' AND type = 'assistant' ORDER BY seq DESC LIMIT 4000`;
   let raw;
   try {
     raw = execFileSync("sqlite3", ["-json", resolved, sql], { encoding: "utf-8" });
@@ -407,15 +410,15 @@ export async function recordStepTranscript(runDir, stepId, { stdout = "", sessio
         return null;
       }
     })();
-    if (manifestNow?.retention_class === "trimmed") return { ok: true, skipped: true };
+    if (manifestNow?.retention_class === "trimmed") return { ok: true, skipped: true, reason: "trimmed" };
     if (transcriptBytesUsed(runDir) >= TRANSCRIPT_MAX_REF_BYTES) {
       markTrimmed(runDir);
-      return { ok: true, skipped: true };
+      return { ok: true, skipped: true, reason: "ref-cap" };
     }
     const cleanStdout = String(stdout ?? "");
     if (Buffer.byteLength(cleanStdout, "utf-8") > TRANSCRIPT_MAX_FILE_BYTES) {
       markTrimmed(runDir);
-      return { ok: true, skipped: true, capped: true };
+      return { ok: true, skipped: true, capped: true, reason: "stdout-cap" };
     }
     mkdirSync(paths.dir, { recursive: true });
     // Capture-time redaction (ADR-478): secrets never enter the ref even
@@ -424,17 +427,22 @@ export async function recordStepTranscript(runDir, stepId, { stdout = "", sessio
     try {
       redStdout = redactDeep(cleanStdout);
     } catch {
-      return { ok: true, skipped: true };
+      return { ok: true, skipped: true, reason: "redact-failed" };
     }
     try {
       const projected = transcriptBytesUsed(runDir) + Buffer.byteLength(redStdout, "utf-8");
       if (projected > TRANSCRIPT_MAX_REF_BYTES) {
         markTrimmed(runDir);
-        return { ok: true, skipped: true, capped: true };
+        return { ok: true, skipped: true, capped: true, reason: "ref-cap" };
       }
       writeFileSync(paths.stdoutLog, redStdout);
+      // I3: index the stdout leg now — a later session-leg cap returns early
+      // and must not leave the on-disk stdout leg unindexed.
+      try {
+        recordArtifact(runDir, { path: `steps/${paths.safeStepId}.stdout.log`, media_type: "text/plain", storage_uri: `git-ref://steps/${paths.safeStepId}.stdout.log`, retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
+      } catch {}
     } catch {
-      return { ok: true, skipped: true };
+      return { ok: true, skipped: true, reason: "stdout-write-failed" };
     }
     // Session leg: failures write an empty file, never fail the step.
     let rows = [];
@@ -463,25 +471,30 @@ export async function recordStepTranscript(runDir, stepId, { stdout = "", sessio
     }
     try {
       if (Buffer.byteLength(sessionText, "utf-8") > TRANSCRIPT_MAX_FILE_BYTES) {
-        // Fail-hard per ADR-548: stop capture, mark trimmed. Keep the
-        // already-written stdout leg — one oversize leg must not nuke both.
+        // Fail-hard per ADR-548: stop capture, mark trimmed. The stdout leg
+        // is already written + indexed above — one oversize leg must not nuke both.
         markTrimmed(runDir);
-        return { ok: true, skipped: true, capped: true };
+        return { ok: true, skipped: true, capped: true, reason: "session-cap" };
       }
       const projected = transcriptBytesUsed(runDir) + Buffer.byteLength(sessionText, "utf-8");
       if (projected > TRANSCRIPT_MAX_REF_BYTES) {
         markTrimmed(runDir);
-        return { ok: true, skipped: true, capped: true };
+        return { ok: true, skipped: true, capped: true, reason: "ref-cap" };
+      }
+      // Skip indexing empty session files (I1: no session id / other agents):
+      // a 0-byte session.jsonl that never fired is not a transcript artifact.
+      if (sessionText.length === 0) {
+        try { writeFileSync(paths.sessionJsonl, ""); } catch {}
+        return { ok: true, skipped: true, reason: "empty-session" };
       }
       writeFileSync(paths.sessionJsonl, sessionText);
+      // Session leg indexed only when non-empty; stdout was indexed at write.
+      try {
+        recordArtifact(runDir, { path: `steps/${paths.safeStepId}.session.jsonl`, media_type: "application/jsonl", storage_uri: `git-ref://steps/${paths.safeStepId}.session.jsonl`, retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
+      } catch {}
     } catch {
-      return { ok: true, skipped: true };
+      return { ok: true, skipped: true, reason: "session-write-failed" };
     }
-    // Index both files (dedup by path: re-runs overwrite, never duplicate).
-    try {
-      recordArtifact(runDir, { path: `steps/${paths.safeStepId}.stdout.log`, media_type: "text/plain", storage_uri: `git-ref://steps/${paths.safeStepId}.stdout.log`, retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
-      recordArtifact(runDir, { path: `steps/${paths.safeStepId}.session.jsonl`, media_type: "application/jsonl", storage_uri: `git-ref://steps/${paths.safeStepId}.session.jsonl`, retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
-    } catch {}
     return { ok: true };
   } catch {
     return { ok: true, skipped: true };

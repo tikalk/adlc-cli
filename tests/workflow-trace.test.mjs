@@ -539,6 +539,59 @@ test("G1: dumpAgentSession scopes the sqlite query by ADLC_AGENT_SESSION_ID", as
   assert.equal(rows[0].text, "hi");
 });
 
+// ── I1/I2/I3 review fixes (kanfil, PR 123) ────────────────────────────────
+
+test("I1: per-step session id is knowable — captureStepTranscript accepts sessionId", async () => {
+  const { captureStepTranscript } = await import("../src/workflow/steps/agent.mjs");
+  const dir = tempDir("i1-sessionid-");
+  const runDirPath = runDir(dir, "i1run");
+  mkdirSync(runDirPath, { recursive: true });
+  const seen = [];
+  const res = await captureStepTranscript({
+    projectRoot: dir,
+    runId: "i1run",
+    stepId: "s1",
+    stdout: "out\n",
+    sessionId: "sess-i1-123",
+    sessionDump: async (id) => {
+      seen.push(id);
+      assert.equal(id, "sess-i1-123");
+      return [{ text: "real step content" }];
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(seen, ["sess-i1-123"]);
+  assert.ok(readFileSync(join(runDirPath, "steps", "s1.session.jsonl"), "utf-8").includes("real step content"));
+});
+
+test("I2: finalize-after-trim keeps trimmed under sampling", async () => {
+  const { initTrace, finalizeTrace, recordStepTranscript, TRANSCRIPT_MAX_FILE_BYTES } =
+    await import("../src/workflow/trace.mjs");
+  const dir = tempDir("i2-trim-");
+  const runDirPath = runDir(dir, "i2run");
+  mkdirSync(runDirPath, { recursive: true });
+  initTrace(runDirPath, { state: { runId: "i2run", workflowId: "w", status: "running", projectRoot: dir } });
+  await recordStepTranscript(runDirPath, "big", { stdout: "x".repeat(TRANSCRIPT_MAX_FILE_BYTES + 16) });
+  assert.equal(readJson(tracePaths(runDirPath).manifest).retention_class, "trimmed");
+  finalizeTrace(runDirPath, { status: "completed", projectRoot: dir }, { sampleRate: 1 });
+  assert.equal(readJson(tracePaths(runDirPath).manifest).retention_class, "trimmed");
+});
+
+test("I3: stdout leg is indexed when the session leg trips the cap", async () => {
+  const { recordStepTranscript } = await import("../src/workflow/trace.mjs");
+  const dir = tempDir("i3-stdout-index-");
+  const runDirPath = runDir(dir, "i3run");
+  mkdirSync(runDirPath, { recursive: true });
+  await recordStepTranscript(runDirPath, "s1", {
+    stdout: "keep me\n",
+    sessionDump: async () => [{ text: "y".repeat(6 * 1024 * 1024) }],
+  });
+  const entries = readJson(tracePaths(runDirPath).artifacts).artifacts;
+  assert.ok(entries.some((a) => a.path === "steps/s1.stdout.log"), "stdout leg must be indexed");
+  assert.ok(!entries.some((a) => a.path === "steps/s1.session.jsonl"), "capped session leg stays unindexed");
+  assert.ok(existsSync(join(runDirPath, "steps", "s1.stdout.log")));
+});
+
 test("G1: re-recorded transcript overwrites artifact index entry instead of duplicating", async () => {
   const { recordStepTranscript } = await import("../src/workflow/trace.mjs");
   const dir = tempDir("g1-dedup-");
@@ -552,4 +605,40 @@ test("G1: re-recorded transcript overwrites artifact index entry instead of dupl
   );
   assert.equal(entries.length, 1);
   assert.equal(readFileSync(join(runDirPath, "steps", "s1.stdout.log"), "utf-8"), "second\n");
+});
+
+test("N2: skip/cap paths carry a reason string", async () => {
+  const { recordStepTranscript, initTrace, TRANSCRIPT_MAX_FILE_BYTES } =
+    await import("../src/workflow/trace.mjs");
+  const dir = tempDir("n2-reason-");
+  const runDirPath = runDir(dir, "n2run");
+  mkdirSync(runDirPath, { recursive: true });
+  const r1 = await recordStepTranscript(runDirPath, "s1", { stdout: "x".repeat(TRANSCRIPT_MAX_FILE_BYTES + 8) });
+  assert.equal(r1.reason, "stdout-cap");
+  initTrace(runDirPath, { state: { runId: "n2run", workflowId: "w", status: "running", projectRoot: dir } });
+  const r2 = await recordStepTranscript(runDirPath, "s2", { stdout: "small\n" });
+  assert.equal(r2.skipped, true);
+  assert.equal(typeof r2.reason, "string");
+});
+
+test("empty session leg stays on disk but unindexed (I1 skip-empty)", async () => {
+  const { recordStepTranscript, transcriptPaths } = await import("../src/workflow/trace.mjs");
+  const dir = tempDir("empty-sess-");
+  const runDirPath = runDir(dir, "erun");
+  mkdirSync(runDirPath, { recursive: true });
+  const res = await recordStepTranscript(runDirPath, "s1", { stdout: "out\n", sessionDump: null });
+  assert.equal(res.ok, true);
+  assert.equal(res.reason, "empty-session");
+  assert.ok(existsSync(join(runDirPath, "steps", "s1.stdout.log")));
+  const entries = readJson(tracePaths(runDirPath).artifacts).artifacts;
+  assert.ok(entries.some((a) => a.path === "steps/s1.stdout.log"));
+  assert.ok(!entries.some((a) => a.path === "steps/s1.session.jsonl"));
+});
+
+test("buildRunCommand threads opencode --session (I1)", async () => {
+  const { buildRunCommand } = await import("../src/run.mjs");
+  const { args } = buildRunCommand("opencode", "do x", { sessionId: "r1-s1" });
+  const idx = args.indexOf("--session");
+  assert.notEqual(idx, -1);
+  assert.equal(args[idx + 1], "r1-s1");
 });

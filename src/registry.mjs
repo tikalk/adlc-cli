@@ -376,6 +376,9 @@ export const RUN_PROFILES = {
     permissionMode: "auto",
     modelFlag: "-m",
     modeFlag: "--agent",
+    // I1: per-step transcript session — opencode run supports --session to
+    // create/continue a named session, which the producer later dumps.
+    sessionFlag: "--session",
     // Interactive handoff form (TTY): full TUI with the prompt auto-sent, which
     // stays resident so the user can answer follow-up questions. NOT
     // `run -i` — on opencode 1.17+ that flag is a no-op (the handler only
