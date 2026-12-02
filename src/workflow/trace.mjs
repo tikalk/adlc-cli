@@ -10,18 +10,23 @@
 // enters the trace passes through the shared text redactor first. Writes are
 // fail-soft at the call sites — telemetry never fails a run.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { homedir } from "node:os";
 import { RunStatus } from "./base.mjs";
 import { redactSecrets } from "./redact.mjs";
 import { readAgent } from "../utils/init-options.mjs";
+import { extractAssistantTexts } from "../format/audit.mjs";
 import { currentHeadSha } from "./gate-context.mjs";
 
 export const TRACE_SCHEMA_VERSION = 1;
+export const TRANSCRIPT_MAX_FILE_BYTES = 5 * 1024 * 1024;
+export const TRANSCRIPT_MAX_REF_BYTES = 20 * 1024 * 1024;
 
 const TRACE_DIR = "trace";
+const STEPS_DIR = "steps";
 const DEFAULT_AGENT_ID = "adlc-cli";
 
 // ADR-364 canonical event types, keyed by the run-log event name.
@@ -42,6 +47,19 @@ export function tracePaths(runDir) {
     manifest: join(dir, "manifest.json"),
     events: join(dir, "events.jsonl"),
     artifacts: join(dir, "artifacts.json"),
+  };
+}
+
+// Per-step transcript files (ADR-548): stdout captured on the step seam plus
+// the post-step agent-session dump, both inside the run dir so they ship in
+// refs/factory-runs/<run_id> via the existing ref write path.
+export function transcriptPaths(runDir, stepId) {
+  const safe = String(stepId ?? "step").replace(/[^A-Za-z0-9._-]+/g, "_");
+  return {
+    dir: join(runDir, STEPS_DIR),
+    stdoutLog: join(runDir, STEPS_DIR, `${safe}.stdout.log`),
+    sessionJsonl: join(runDir, STEPS_DIR, `${safe}.session.jsonl`),
+    safeStepId: safe,
   };
 }
 
@@ -264,12 +282,19 @@ export function finalizeTrace(runDir, state, { sampleRate } = {}) {
     if (status === RunStatus.COMPLETED) {
       const rate = sampleRate ?? successSampleRate();
       if (sampledIn(manifest.run_id, rate)) {
-        manifest.retention_class = "full-sampled";
+        // Trimmed is terminal (ADR-548): sampling must not erase the cap signal.
+        if (manifest.retention_class !== "trimmed") {
+          manifest.retention_class = "full-sampled";
+        }
         manifest.trace_pruned = false;
       } else {
-        manifest.retention_class = "manifest-only";
+        // ADR-548 trimmed supersedes later sampling: keep already-captured
+        // transcript legs, only prune the event stream.
         manifest.trace_pruned = true;
         rmSync(paths.events, { force: true });
+        if (manifest.retention_class !== "trimmed") {
+          manifest.retention_class = "manifest-only";
+        }
       }
     } else {
       manifest.retention_class = "full";
@@ -287,6 +312,217 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 // Append a content-addressed artifact entry. `path` (relative to the run dir)
 // hashes a local file; otherwise an explicit content_sha256 is required.
 // Invalid input throws — callers decide whether that is fatal.
+// Fail-hard cap (ADR-548): stop transcript writes past the per-file / per-ref
+// budgets, mark `trimmed`, keep the run going. Per-file: any single write
+// larger than TRANSCRIPT_MAX_FILE_BYTES is refused. Per-ref: the running
+// total of steps/*.log + steps/*.session.jsonl past TRANSCRIPT_MAX_REF_BYTES
+// stops further transcript capture. Callers stay fail-soft: always {ok:true}.
+function transcriptBytesUsed(runDir) {
+  let total = 0;
+  try {
+    const dir = join(runDir, STEPS_DIR);
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".stdout.log") && !name.endsWith(".session.jsonl")) continue;
+      try {
+        total += statSync(join(dir, name)).size;
+      } catch {}
+    }
+  } catch {}
+  return total;
+}
+
+function markTrimmed(runDir) {
+  try {
+    const paths = tracePaths(runDir);
+    const raw = readFileSync(paths.manifest, "utf-8");
+    const doc = JSON.parse(raw);
+    if (doc.retention_class === "trimmed") return;
+    doc.retention_class = "trimmed";
+    doc.trace_pruned = false;
+    writeJson(paths.manifest, doc);
+    try {
+      const arts = JSON.parse(readFileSync(paths.artifacts, "utf-8"));
+      arts.retention_class = "trimmed";
+      writeJson(paths.artifacts, arts);
+    } catch {}
+  } catch {}
+}
+
+// Opencode session dump scoped by ADLC_AGENT_SESSION_ID (plan step seam):
+// rows come from the session store; only assistant texts are kept, via the
+// existing audit.mjs extractor. Fail-soft — any store error yields [].
+export async function dumpAgentSession(sessionId, { query = defaultSessionQuery, dbPath } = {}) {
+  if (!sessionId) return [];
+  let rows;
+  try {
+    rows = await query(dbPath, sessionId);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const row of rows ?? []) {
+    for (const text of extractAssistantTexts(row)) out.push({ text });
+  }
+  return out;
+}
+
+// Default opencode sqlite lookup: session_message rows for one session id.
+// dbPath defaults to the well-known local store location.
+function defaultSessionQuery(dbPath, sessionId) {
+  const resolved =
+    dbPath ??
+    join(homedir() ?? "~", ".local", "share", "opencode", "opencode.db");
+  const sql = `SELECT data FROM session_message WHERE session_id = '${String(sessionId).replace(/'/g, "''")}' AND type = 'assistant' ORDER BY seq DESC LIMIT 4000`;
+  let raw;
+  try {
+    raw = execFileSync("sqlite3", ["-json", resolved, sql], { encoding: "utf-8" });
+  } catch {
+    return [];
+  }
+  if (!raw.trim()) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  return (Array.isArray(parsed) ? parsed : []).map((r) => {
+    try {
+      return JSON.parse(r.data);
+    } catch {
+      return null;
+    }
+  }).filter(Boolean);
+}
+
+// Per-step transcript producer (ADR-548, post-step cadence): capture-time
+// redacted stdout + session dump into steps/<step>.{stdout.log,session.jsonl}
+// and index both in trace/artifacts.json with git-ref:// URIs. Fail-soft:
+// every failure path returns {ok:true} (with capped/skipped flags) so a
+// producer failure never fails the step or run. No S3 changes (ref-first).
+export async function recordStepTranscript(runDir, stepId, { stdout = "", sessionDump = null } = {}) {
+  try {
+    const paths = transcriptPaths(runDir, stepId);
+    const manifestNow = (() => {
+      try {
+        return JSON.parse(readFileSync(tracePaths(runDir).manifest, "utf-8"));
+      } catch {
+        return null;
+      }
+    })();
+    if (manifestNow?.retention_class === "trimmed") return { ok: true, skipped: true, reason: "trimmed" };
+    if (transcriptBytesUsed(runDir) >= TRANSCRIPT_MAX_REF_BYTES) {
+      markTrimmed(runDir);
+      return { ok: true, skipped: true, reason: "ref-cap" };
+    }
+    const cleanStdout = String(stdout ?? "");
+    if (Buffer.byteLength(cleanStdout, "utf-8") > TRANSCRIPT_MAX_FILE_BYTES) {
+      markTrimmed(runDir);
+      return { ok: true, skipped: true, capped: true, reason: "stdout-cap" };
+    }
+    mkdirSync(paths.dir, { recursive: true });
+    // Capture-time redaction (ADR-478): secrets never enter the ref even
+    // transiently. A redactor failure stops capture, never the step.
+    let redStdout;
+    try {
+      redStdout = redactDeep(cleanStdout);
+    } catch {
+      return { ok: true, skipped: true, reason: "redact-failed" };
+    }
+    try {
+      const projected = transcriptBytesUsed(runDir) + Buffer.byteLength(redStdout, "utf-8");
+      if (projected > TRANSCRIPT_MAX_REF_BYTES) {
+        markTrimmed(runDir);
+        return { ok: true, skipped: true, capped: true, reason: "ref-cap" };
+      }
+      writeFileSync(paths.stdoutLog, redStdout);
+      // I3: index the stdout leg now — a later session-leg cap returns early
+      // and must not leave the on-disk stdout leg unindexed.
+      try {
+        recordArtifact(runDir, { path: `steps/${paths.safeStepId}.stdout.log`, media_type: "text/plain", storage_uri: `git-ref://steps/${paths.safeStepId}.stdout.log`, retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
+      } catch {}
+    } catch {
+      return { ok: true, skipped: true, reason: "stdout-write-failed" };
+    }
+    // Session leg: failures write an empty file, never fail the step.
+    // Size check BEFORE redaction: the URL-credentials regex cost grows with
+    // input length, so cap raw text first (stdout leg already does this).
+    let rows = [];
+    if (typeof sessionDump === "function") {
+      try {
+        rows = (await sessionDump()) ?? [];
+      } catch {
+        rows = [];
+      }
+    }
+    try {
+      let rawLen = 0;
+      for (const row of rows) {
+        const texts =
+          row && typeof row === "object" && "text" in row
+            ? [row.text]
+            : extractAssistantTexts(row);
+        for (const x of texts) {
+          if (typeof x === "string" && x) {
+            rawLen += Buffer.byteLength(x, "utf-8");
+            if (rawLen > TRANSCRIPT_MAX_FILE_BYTES) {
+              markTrimmed(runDir);
+              return { ok: true, skipped: true, capped: true, reason: "session-cap" };
+            }
+          }
+        }
+      }
+    } catch {
+      return { ok: true, skipped: true, reason: "session-write-failed" };
+    }
+    let sessionText = "";
+    try {
+      const lines = [];
+      for (const row of rows) {
+        const texts =
+          row && typeof row === "object" && "text" in row
+            ? [row.text]
+            : extractAssistantTexts(row);
+        for (const t of texts) {
+          if (typeof t === "string" && t) lines.push(JSON.stringify({ text: redactDeep(t) }));
+        }
+      }
+      sessionText = lines.length ? lines.join("\n") + "\n" : "";
+    } catch {
+      sessionText = "";
+    }
+    try {
+      if (Buffer.byteLength(sessionText, "utf-8") > TRANSCRIPT_MAX_FILE_BYTES) {
+        // Fail-hard per ADR-548: stop capture, mark trimmed. The stdout leg
+        // is already written + indexed above — one oversize leg must not nuke both.
+        markTrimmed(runDir);
+        return { ok: true, skipped: true, capped: true, reason: "session-cap" };
+      }
+      const projected = transcriptBytesUsed(runDir) + Buffer.byteLength(sessionText, "utf-8");
+      if (projected > TRANSCRIPT_MAX_REF_BYTES) {
+        markTrimmed(runDir);
+        return { ok: true, skipped: true, capped: true, reason: "ref-cap" };
+      }
+      // Skip indexing empty session files (I1: no session id / other agents):
+      // a 0-byte session.jsonl that never fired is not a transcript artifact.
+      if (sessionText.length === 0) {
+        try { writeFileSync(paths.sessionJsonl, ""); } catch {}
+        return { ok: true, skipped: true, reason: "empty-session" };
+      }
+      writeFileSync(paths.sessionJsonl, sessionText);
+      // Session leg indexed only when non-empty; stdout was indexed at write.
+      try {
+        recordArtifact(runDir, { path: `steps/${paths.safeStepId}.session.jsonl`, media_type: "application/jsonl", storage_uri: `git-ref://steps/${paths.safeStepId}.session.jsonl`, retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
+      } catch {}
+    } catch {
+      return { ok: true, skipped: true, reason: "session-write-failed" };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: true, skipped: true };
+  }
+}
+
 export function recordArtifact(runDir, artifact = {}) {
   const paths = tracePaths(runDir);
   mkdirSync(paths.dir, { recursive: true });
@@ -327,7 +563,10 @@ export function recordArtifact(runDir, artifact = {}) {
   }
 
   entry.created_at = nowIso();
-  doc.artifacts.push(redactDeep(entry));
+  const redacted = redactDeep(entry);
+  const prior = doc.artifacts.findIndex((a) => a && a.path === redacted.path);
+  if (prior >= 0) doc.artifacts[prior] = redacted;
+  else doc.artifacts.push(redacted);
   writeJson(paths.artifacts, doc);
   return entry;
 }

@@ -19,7 +19,7 @@ const TOKEN_PATTERNS = [
 export function redactSecrets(text, env = process.env) {
   let out = text
     // userinfo in URLs: https://user:token@host → https://***@host
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1***@")
+    .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/@]+@/gi, "$1***@")
     // Authorization-style headers and key=value pairs: everything after the
     // separator to the end of the line is masked, keeping only a known auth
     // scheme. Multi-parameter schemes (AWS SigV4, Digest) carry credentials

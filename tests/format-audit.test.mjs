@@ -17,6 +17,18 @@ test("extracts text from flat records", () => {
   assert.deepEqual(extractAssistantTexts({ type: "assistant", text: "hi" }), ["hi"]);
 });
 
+test("extracts text from opencode store shapes (parts array + string content)", () => {
+  assert.deepEqual(
+    extractAssistantTexts({ type: "assistant", parts: [{ type: "text", text: "hi parts" }] }),
+    ["hi parts"],
+  );
+  assert.deepEqual(
+    extractAssistantTexts({ role: "assistant", content: "echo hi string" }),
+    ["echo hi string"],
+  );
+  assert.deepEqual(extractAssistantTexts({ type: "assistant", content: "echo hi flat" }), ["echo hi flat"]);
+});
+
 test("ignores user records", () => {
   assert.deepEqual(extractAssistantTexts({ type: "user", message: { content: [{ type: "text", text: "q" }] } }), []);
 });

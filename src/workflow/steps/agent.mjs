@@ -14,6 +14,38 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { dirname, join } from "node:path";
 import { currentHeadSha } from "../gate-context.mjs";
 import { redactSecrets } from "../redact.mjs";
+import { dumpAgentSession, recordStepTranscript } from "../trace.mjs";
+
+// I1: session identity for the step. Opencode-only: runAgentStep mints a
+// per-step id (runId-stepId) and passes it as `opencode run --session`, so
+// the post-step dump reads back this step's own agent session. Other agents
+// have no session flag — sessionDump stays unset, session leg stays empty
+// and unindexed, stdout-only (never fails the run).
+export function stepSessionId({ runId, stepId, sessionId } = {}) {
+  if (sessionId === null) return null;
+  if (typeof sessionId === "string" && sessionId !== "") return sessionId;
+  if (typeof runId === "string" && typeof stepId === "string" && SAFE_ID.test(runId) && SAFE_ID.test(stepId)) {
+    return `${runId}-${stepId}`;
+  }
+  return null;
+}
+
+export async function captureStepTranscript({ projectRoot, runId, stepId, stdout, sessionDump, sessionId } = {}) {
+  try {
+    if (!projectRoot || !runId || !stepId) return { ok: true, skipped: true, reason: "bad-ids" };
+    if (!SAFE_ID.test(runId) || !SAFE_ID.test(stepId)) return { ok: true, skipped: true, reason: "bad-ids" };
+    const runDir = join(projectRoot, ".adlc", "workflows", "runs", runId);
+    const resolvedSessionId = sessionId === null ? null : (stepSessionId({ runId, stepId, sessionId })
+      ?? (typeof process.env.ADLC_AGENT_SESSION_ID === "string" && process.env.ADLC_AGENT_SESSION_ID !== "" ? process.env.ADLC_AGENT_SESSION_ID : null));
+    const dump =
+      typeof sessionDump === "function"
+        ? sessionDump.length > 0 ? (async () => sessionDump(resolvedSessionId)) : sessionDump
+        : resolvedSessionId ? (async () => dumpAgentSession(resolvedSessionId)) : null;
+    return await recordStepTranscript(runDir, stepId, { stdout: stdout ?? "", sessionDump: dump });
+  } catch {
+    return { ok: true, skipped: true, reason: "capture-failed" };
+  }
+}
 
 const rid = (config) => `'${config.id ?? "?"}'`;
 
@@ -99,11 +131,16 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
 
   let taskHandle;
   try {
+    // I1: per-step session for the transcript dump (opencode-only). Minted
+    // from run+step ids so the post-step dump reads this step's own session.
+    const agentSessionId = stepSessionId({ runId: context.runId, stepId: config.id });
+    if (agentSessionId && profile.sessionFlag) runEnv.ADLC_AGENT_SESSION_ID = agentSessionId;
     taskHandle = runTask({
       profile,
       prompt,
       model,
       mode,
+      sessionId: profile.sessionFlag ? agentSessionId : undefined,
       cwd: context.projectRoot || process.cwd(),
       env: runEnv,
       onLine: (line) => {
@@ -155,6 +192,7 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
 
   if (process.listenerCount("SIGINT") > 0 && exit.signal === "SIGINT") {
     output.interrupted = true;
+    await emitStepTranscript(context, config, output);
     return new StepResult({
       status: StepStatus.FAILED,
       error: `Agent step ${rid(config)} interrupted (SIGINT).`,
@@ -173,6 +211,7 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
     // elapsed but no fast_failure mark.
     const agentElapsedSeconds = Number(process.hrtime.bigint() - spawnedAt) / 1e9;
     output.agent_elapsed_seconds = Math.round(agentElapsedSeconds * 10) / 10;
+    await emitStepTranscript(context, config, output);
     return new StepResult({
       status: StepStatus.FAILED,
       error:
@@ -192,6 +231,7 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
     const fastFailure = !timedOut && agentElapsedSeconds < fastFailureThresholdSeconds();
     output.agent_elapsed_seconds = Math.round(agentElapsedSeconds * 10) / 10;
     if (fastFailure) output.fast_failure = true;
+    await emitStepTranscript(context, config, output);
     return new StepResult({
       status: StepStatus.FAILED,
       error:
@@ -213,6 +253,7 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
   // the whole object, and the refusal must still end the run (fail closed).
   const blocked = readBlockedConclusion(runEnv.ADLC_STEP_OUTPUT);
   if (blocked !== null) {
+    await emitStepTranscript(context, config, output);
     return new StepResult({
       status: StepStatus.FAILED,
       // Agent-written text: redact secrets with the env the agent ran with,
@@ -229,28 +270,32 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
   if (question.valid) {
     const pauseCount = priorPauseCount(context, config) + 1;
     if (pauseCount > MAX_QUESTION_PAUSES) {
+      await emitStepTranscript(context, config, { ...output, pause_count: pauseCount });
       return new StepResult({
         status: StepStatus.FAILED,
         error: `Agent step ${rid(config)}: blocked: question budget exhausted (max ${MAX_QUESTION_PAUSES} pauses per step per run).`,
         output: { ...output, pause_count: pauseCount },
       });
     }
+    const pausedOutput = {
+      ...output,
+      kind: "question",
+      answer_input: `answer_${config.id}`,
+      payload: question.payload,
+      head_sha: currentHeadSha(context.projectRoot) ?? "unknown",
+      pause_count: pauseCount,
+    };
+    await emitStepTranscript(context, config, pausedOutput);
     return new StepResult({
       status: StepStatus.PAUSED,
-      output: {
-        ...output,
-        kind: "question",
-        answer_input: `answer_${config.id}`,
-        payload: question.payload,
-        head_sha: currentHeadSha(context.projectRoot) ?? "unknown",
-        pause_count: pauseCount,
-      },
+      output: pausedOutput,
     });
   }
   if (question.present) {
     console.error(`[workflow] step ${rid(config)}: question payload ignored (${question.why})`);
     output.question_warning = `question payload ignored: ${question.why}`;
   }
+  await emitStepTranscript(context, config, output);
   return new StepResult({ status: StepStatus.COMPLETED, output });
 }
 
@@ -446,6 +491,32 @@ export function runContextEnv(context, config) {
   const issueRef = context.inputs?.issue_ref;
   if (typeof issueRef === "string" && issueRef !== "") env.ADLC_ISSUE_REF = issueRef;
   return env;
+}
+
+// Post-step transcript capture (ADR-548, fail-soft): runs at every agent-step
+// exit point after `output` is final. Never throws, never changes the result.
+async function emitStepTranscript(context, config, output) {
+  try {
+    const stepId = typeof config.id === "string" ? config.id : null;
+    const runId = typeof context.runId === "string" ? context.runId : null;
+    if (!stepId || !runId || !context.projectRoot) return;
+    // Session dump is opencode-only: only pass a sessionId when the step ran
+    // an agent whose profile has a sessionFlag, else skip the sqlite lookup.
+    const agentKey = config.integration ?? context.defaultIntegration ?? null;
+    let hasSessionFlag = false;
+    try {
+      hasSessionFlag = Boolean(agentKey && getRunProfile(agentKey).sessionFlag);
+    } catch {
+      hasSessionFlag = false;
+    }
+    await captureStepTranscript({
+      projectRoot: context.projectRoot,
+      runId,
+      stepId,
+      stdout: output?.stdout ?? "",
+      sessionId: hasSessionFlag ? stepSessionId({ runId, stepId }) : null,
+    });
+  } catch {}
 }
 
 // The step's structured result: a flat object of short strings, merged only
