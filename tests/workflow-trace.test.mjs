@@ -453,6 +453,99 @@ test("I-2: finalize refreshes manifest head_sha when steps moved the repo HEAD",
 
 // ── M25 G1 transcript producer contract (RED: producer missing) ──────────
 
+test("299: mem file counts toward the ref cap (no silent budget breach)", async () => {
+  // RED: transcriptBytesUsed ignores .mem.jsonl, so a bursting step could
+  // push mem rows past the 20MB ref budget without tripping trimmed.
+  const { startMemSampler, memPaths, transcriptPaths } = await import("../src/workflow/trace.mjs");
+  const dir = tempDir("299-memcap-");
+  const runDirPath = runDir(dir, "mcap");
+  mkdirSync(runDirPath, { recursive: true });
+  // Seed the mem file with a large row, then record a transcript and check
+  // the cap logic sees it — via a second recordStepTranscript hitting ref-cap.
+  const { recordStepTranscript, initTrace, TRANSCRIPT_MAX_FILE_BYTES, TRANSCRIPT_MAX_REF_BYTES } =
+    await import("../src/workflow/trace.mjs");
+  initTrace(runDirPath, { state: { runId: "mcap", workflowId: "w", status: "running", projectRoot: dir } });
+  const stop = startMemSampler(runDirPath, "stepM", { intervalMs: 10, read: () => ({ containerMb: 1, agentRssMb: 2 }) });
+  await new Promise((r) => setTimeout(r, 25));
+  await stop();
+  // Grow the mem file near the ref cap to prove accounting includes it.
+  const big = "x".repeat(TRANSCRIPT_MAX_REF_BYTES + 1024);
+  const { appendFileSync } = await import("node:fs");
+  appendFileSync(memPaths(runDirPath, "stepM").memJsonl, big + "\n", "utf-8");
+  const res = await recordStepTranscript(runDirPath, "stepNext", { stdout: "hello\n" });
+  assert.equal(res.skipped, true, "ref cap must trip when mem rows fill the budget");
+  assert.equal(res.reason, "ref-cap");
+});
+
+test("299: agent step records a live timestamped event line per stdout line", async () => {
+  // RED: onLine only accumulates stdout; a killed pod leaves no timestamped
+  // mapping of agent-output-by-time for the burst window.
+  const { startEventTee, memPaths } = await import("../src/workflow/trace.mjs");
+  const dir = tempDir("299-evtee-");
+  const runDirPath = runDir(dir, "mev");
+  mkdirSync(runDirPath, { recursive: true });
+  const tee = startEventTee(runDirPath, "stepE");
+  tee("first line");
+  tee("second line");
+  await tee.close();
+  const { readFileSync: rf } = await import("node:fs");
+  const rows = rf(memPaths(runDirPath, "stepE").eventsJsonl, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].line, "first line");
+  assert.ok(!Number.isNaN(Date.parse(rows[0].t)));
+});
+
+test("299: mem sampler default reader writes real rows", async () => {
+  const { startMemSampler, memPaths } = await import("../src/workflow/trace.mjs");
+  const dir = tempDir("299-memdef-");
+  const runDirPath = runDir(dir, "m2");
+  mkdirSync(runDirPath, { recursive: true });
+  const stop = startMemSampler(runDirPath, "stepD", { intervalMs: 10 });
+  await new Promise((r) => setTimeout(r, 35));
+  await stop();
+  const rows = readFileSync(memPaths(runDirPath, "stepD").memJsonl, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(rows.length >= 1);
+  for (const row of rows) {
+    assert.ok(!Number.isNaN(Date.parse(row.t)));
+    assert.ok(row.agentRssMb === null || typeof row.agentRssMb === "number");
+  }
+});
+
+test("299: mem sampler writes timestamped container/agent rows", async () => {
+  const { startMemSampler, memPaths } = await import("../src/workflow/trace.mjs");
+  const dir = tempDir("299-mem-");
+  const runDirPath = runDir(dir, "m1");
+  mkdirSync(runDirPath, { recursive: true });
+  const stop = startMemSampler(runDirPath, "stepM", { intervalMs: 10, read: () => ({ containerMb: 100, agentRssMb: 42 }) });
+  await new Promise((r) => setTimeout(r, 45));
+  await stop();
+  const lines = readFileSync(memPaths(runDirPath, "stepM").memJsonl, "utf-8").trim().split("\n");
+  assert.ok(lines.length >= 2, "at least two samples");
+  for (const l of lines) {
+    const row = JSON.parse(l);
+    assert.ok(typeof row.t === "string" && row.containerMb === 100 && row.agentRssMb === 42);
+  }
+});
+
+test("299: recordStepTranscript indexes mem + events legs when present", async () => {
+  const { recordStepTranscript, startMemSampler, startEventTee, memPaths, transcriptPaths, tracePaths } =
+    await import("../src/workflow/trace.mjs");
+  const dir = tempDir("299-idx-");
+  const runDirPath = runDir(dir, "mid");
+  mkdirSync(runDirPath, { recursive: true });
+  const stop = startMemSampler(runDirPath, "stepI", { intervalMs: 10, read: () => ({ containerMb: 7, agentRssMb: 8 }) });
+  const tee = startEventTee(runDirPath, "stepI");
+  tee("hello");
+  await new Promise((r) => setTimeout(r, 25));
+  await stop();
+  await tee.close();
+  const res = await recordStepTranscript(runDirPath, "stepI", { stdout: "hello\n", sessionDump: async () => [] });
+  assert.equal(res.ok, true);
+  const doc = readJson(tracePaths(runDirPath).artifacts);
+  assert.ok(doc.artifacts.some((a) => a.path === "steps/stepI.mem.jsonl"), "mem leg indexed");
+  assert.ok(doc.artifacts.some((a) => a.path === "steps/stepI.events.jsonl"), "events leg indexed");
+});
+
 test("G1: recordStepTranscript writes redacted per-step files + git-ref artifacts", async () => {
   const { recordStepTranscript, transcriptPaths } = await import("../src/workflow/trace.mjs");
   const dir = tempDir("g1-transcript-");
