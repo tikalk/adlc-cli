@@ -6,6 +6,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { parseYaml } from "../utils/yaml.mjs";
 import { error, out } from "../ui/index.mjs";
+import { printTriggerHelp } from "../help.mjs";
 
 const WORKSPACE_FILE = ".adlc/workspace.yml";
 const RATE_UNITS = ["Second", "Minute", "Hour"];
@@ -30,10 +31,13 @@ export function triggersToCollectors(triggers) {
   const problems = [];
   const collectors = {};
   for (const t of triggers ?? []) {
-    const c = t?.collector;
-    if (!c || c.kind !== "slack") continue;
     const where = `trigger ${t?.name ?? "?"}`;
     if (!t?.name) { problems.push(`${where}: name required`); continue; }
+    if (typeof t.workflow !== "string" || !t.workflow) { problems.push(`${where}: workflow required`); continue; }
+    if (t.on !== undefined && (typeof t.on !== "object" || t.on === null || Array.isArray(t.on))) { problems.push(`${where}: on must be a mapping (v1 ignores its contents)`); continue; }
+    const c = t?.collector;
+    if (!c) { problems.push(`${where}: collector required`); continue; }
+    if (c.kind !== "slack") { problems.push(`${where}: unknown collector kind ${JSON.stringify(c.kind ?? null)} (v1 supports: slack)`); continue; }
     if (!Array.isArray(c.channelIds) || !c.channelIds.length) { problems.push(`${where}: channelIds required`); continue; }
     if (!Array.isArray(c.projectPaths) || !c.projectPaths.length) { problems.push(`${where}: projectPaths required`); continue; }
     const bad = validateOpen(c.open, where);
@@ -47,11 +51,13 @@ export function triggersToCollectors(triggers) {
 
 function toYaml(obj, indent = 0) {
   // Minimal JSON→YAML for our shapes: mappings + string/bool/int scalars +
-  // lists of scalars or mappings. Keys are ours (no quoting needed).
+  // lists of scalars or mappings. Keys are ours (no quoting needed); all
+  // string VALUES are double-quoted so YAML-significant spellings
+  // (true, null, 1.0, trailing #) never reinterpret on load.
   const pad = "  ".repeat(indent);
   if (obj === null || obj === undefined) return "null";
   if (typeof obj === "boolean" || typeof obj === "number") return String(obj);
-  if (typeof obj === "string") return obj;
+  if (typeof obj === "string") return JSON.stringify(obj);
   if (Array.isArray(obj)) {
     if (!obj.length) return "[]";
     return obj
@@ -73,10 +79,11 @@ function toYaml(obj, indent = 0) {
     .join("");
 }
 
-export async function cmdTriggerRender(args, flags, argv) {
-  let backend = flags.backend;
-  const bi = (argv ?? []).findIndex((a) => a === "--backend");
-  if (bi >= 0) backend = (argv ?? [])[bi + 1];
+export async function cmdTriggerRender(args, flags) {
+  // Synchronous by design: the render is local YAML-in/YAML-out, sub-second.
+  // No detached path (F4 decision) — a slow network/backend render would
+  // revisit this, with fds redirected per ADR-heartbeat, never inherited.
+  const backend = flags.backend;
   if (backend !== "argo-events") {
     error(`--backend must be argo-events (got: ${backend ?? "(missing)"})`);
     return 1;
@@ -94,8 +101,9 @@ export async function cmdTriggerRender(args, flags, argv) {
     return 1;
   }
   const name = ws?.factory?.name ?? ws?.name ?? "workspace";
-  if (typeof name === "string" && name.length > 42) {
-    error("workspace name is 42 characters or fewer");
+  // Chart workspace keys are slugs; a raw name lands in Helm values YAML.
+  if (typeof name !== "string" || name.length > 42 || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) {
+    error("workspace name must match ^[A-Za-z0-9][A-Za-z0-9_-]*$ and be 42 characters or fewer");
     return 1;
   }
   const { collectors, problems } = triggersToCollectors(ws?.factory?.triggers);
@@ -107,14 +115,14 @@ export async function cmdTriggerRender(args, flags, argv) {
   return 0;
 }
 
-export async function cmdTrigger(args, flags, argv) {
+export async function cmdTrigger(args, flags) {
   const sub = args[0] ?? "help";
-  if (sub === "render") return cmdTriggerRender(args.slice(1), flags, argv);
+  if (sub === "render") return cmdTriggerRender(args.slice(1), flags);
   if (sub === "help") {
-    out("Usage: adlc-cli trigger render --backend argo-events");
+    printTriggerHelp();
     return 0;
   }
   error(`Unknown trigger command: "${sub}"`);
-  out("Usage: adlc-cli trigger render --backend argo-events");
+  printTriggerHelp();
   return 1;
 }

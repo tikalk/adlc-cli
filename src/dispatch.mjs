@@ -354,6 +354,10 @@ export function parseArgs(argv) {
       flags.dryRun = true;
     } else if (arg === "--link") {
       flags.link = true;
+    } else if (arg === "--backend") {
+      flags.backend = rest[++i];
+    } else if (arg.startsWith("--backend=")) {
+      flags.backend = arg.slice("--backend=".length);
     } else if (arg === "--ignore-only") {
       flags.ignoreOnly = true;
     } else if (arg === "--format") {
