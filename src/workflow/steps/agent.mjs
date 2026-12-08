@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { dirname, join } from "node:path";
 import { currentHeadSha } from "../gate-context.mjs";
 import { redactSecrets } from "../redact.mjs";
-import { dumpAgentSession, recordStepTranscript } from "../trace.mjs";
+import { dumpAgentSession, recordStepTranscript, startEventTee, startMemSampler } from "../trace.mjs";
 
 // I1: session identity for the step. Opencode-only: runAgentStep mints a
 // per-step id (runId-stepId) and passes it as `opencode run --session`, so
@@ -128,6 +128,16 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
   let exit = { code: null, signal: null };
   let timedOut = false;
   let timer = null;
+  // 299 step 1: burst visibility for the step's whole attempt. The memory
+  // sampler appends cgroup+RSS rows every 5s; the event tee timestamps each
+  // agent stdout line as it streams. Both land next to the transcript files
+  // so a burst maps to agent output by time. Capture-time redact: the tee
+  // masks each line with the agent's env before writing (never raw).
+  const stepRunDir = join(context.projectRoot, ".adlc", "workflows", "runs", context.runId);
+  // Started inside try: a step that never spawns leaves no sampler behind.
+  let stopMem = async () => {};
+  let eventTee = () => {};
+  eventTee.close = async () => {};
 
   let taskHandle;
   try {
@@ -135,6 +145,9 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
     // from run+step ids so the post-step dump reads this step's own session.
     const agentSessionId = stepSessionId({ runId: context.runId, stepId: config.id });
     if (agentSessionId && profile.sessionFlag) runEnv.ADLC_AGENT_SESSION_ID = agentSessionId;
+    const liveMem = startMemSampler(stepRunDir, config.id);
+    stopMem = liveMem;
+    eventTee = startEventTee(stepRunDir, config.id);
     taskHandle = runTask({
       profile,
       prompt,
@@ -145,6 +158,7 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
       env: runEnv,
       onLine: (line) => {
         stdout += line + "\n";
+        try { eventTee(redactSecrets(line, runEnv)); } catch {}
       },
     });
   } catch (err) {
@@ -177,6 +191,8 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
     exit = await promise;
   } finally {
     if (timer) clearTimeout(timer);
+    await stopMem();
+    await eventTee.close();
     process.off("SIGINT", onInt);
   }
 

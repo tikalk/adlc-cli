@@ -50,6 +50,73 @@ export function tracePaths(runDir) {
   };
 }
 
+// 299 step 1: burst visibility. A tiny interval sampler appends one JSON
+// row per tick — container memory + opencode RSS — next to the step's
+// transcript files, so the next OOM can be matched to what the agent did.
+// Fail-soft: every error yields {ok:true}; a dead sampler stops rows, never
+// the step. The default reader is best-effort (cgroup v2 + own RSS); tests
+// inject `read`.
+export function memPaths(runDir, stepId) {
+  const safe = String(stepId ?? "step").replace(/[^A-Za-z0-9._-]+/g, "_");
+  return {
+    memJsonl: join(runDir, STEPS_DIR, `${safe}.mem.jsonl`),
+    eventsJsonl: join(runDir, STEPS_DIR, `${safe}.events.jsonl`),
+  };
+}
+
+// 299 step 1: live event tee. Called per stdout line while the agent runs so
+// a killed pod still leaves a timestamped mapping of agent-output-by-time.
+// Fail-soft: every error is swallowed; close() is idempotent. Per-file cap:
+// lines past TRANSCRIPT_MAX_FILE_BYTES are dropped, never the step.
+export function startEventTee(runDir, stepId) {
+  let closed = false;
+  try {
+    mkdirSync(join(runDir, STEPS_DIR), { recursive: true });
+  } catch {}
+  const path = memPaths(runDir, stepId).eventsJsonl;
+  const tee = (line) => {
+    if (closed) return;
+    try {
+      try {
+        if (statSync(path).size >= TRANSCRIPT_MAX_FILE_BYTES) return;
+      } catch {}
+      appendFileSync(path, JSON.stringify({ t: new Date().toISOString(), line: String(line ?? "") }) + "\n", "utf-8");
+    } catch {}
+  };
+  tee.close = async () => { closed = true; };
+  return tee;
+}
+
+export function startMemSampler(runDir, stepId, { intervalMs = 5000, read = defaultMemRead } = {}) {
+  let timer = null;
+  try {
+    mkdirSync(join(runDir, STEPS_DIR), { recursive: true });
+    const path = memPaths(runDir, stepId).memJsonl;
+    timer = setInterval(() => {
+      try {
+        const s = read();
+        if (!s) return;
+        if (transcriptBytesUsed(runDir) >= TRANSCRIPT_MAX_REF_BYTES) return;
+        appendFileSync(path, JSON.stringify({ t: new Date().toISOString(), containerMb: s.containerMb ?? null, agentRssMb: s.agentRssMb ?? null }) + "\n", "utf-8");
+      } catch {}
+    }, intervalMs);
+    if (timer.unref) timer.unref();
+  } catch {}
+  return async () => { try { if (timer) clearInterval(timer); } catch {} };
+}
+
+function defaultMemRead() {
+  let containerMb = null;
+  try {
+    containerMb = Math.round(Number(readFileSync("/sys/fs/cgroup/memory.current", "utf-8")) / 1048576);
+  } catch {}
+  let agentRssMb = null;
+  try {
+    agentRssMb = Math.round(process.memoryUsage().rss / 1048576);
+  } catch {}
+  return { containerMb, agentRssMb };
+}
+
 // Per-step transcript files (ADR-548): stdout captured on the step seam plus
 // the post-step agent-session dump, both inside the run dir so they ship in
 // refs/factory-runs/<run_id> via the existing ref write path.
@@ -315,14 +382,15 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 // Fail-hard cap (ADR-548): stop transcript writes past the per-file / per-ref
 // budgets, mark `trimmed`, keep the run going. Per-file: any single write
 // larger than TRANSCRIPT_MAX_FILE_BYTES is refused. Per-ref: the running
-// total of steps/*.log + steps/*.session.jsonl past TRANSCRIPT_MAX_REF_BYTES
+// total of steps/*.log + steps/*.session.jsonl + steps/*.mem.jsonl +
+// steps/*.events.jsonl past TRANSCRIPT_MAX_REF_BYTES
 // stops further transcript capture. Callers stay fail-soft: always {ok:true}.
 function transcriptBytesUsed(runDir) {
   let total = 0;
   try {
     const dir = join(runDir, STEPS_DIR);
     for (const name of readdirSync(dir)) {
-      if (!name.endsWith(".stdout.log") && !name.endsWith(".session.jsonl")) continue;
+      if (!name.endsWith(".stdout.log") && !name.endsWith(".session.jsonl") && !name.endsWith(".mem.jsonl") && !name.endsWith(".events.jsonl")) continue;
       try {
         total += statSync(join(dir, name)).size;
       } catch {}
@@ -503,6 +571,17 @@ export async function recordStepTranscript(runDir, stepId, { stdout = "", sessio
         markTrimmed(runDir);
         return { ok: true, skipped: true, capped: true, reason: "ref-cap" };
       }
+      // 299 step 1: index the live legs (best-effort, empty-safe — empty
+      // session skips the file leg the same way). Missing files throw
+      // inside recordArtifact; swallowed, never the step.
+      for (const [name, media] of [[memPaths(runDir, stepId).memJsonl, "application/jsonl"], [memPaths(runDir, stepId).eventsJsonl, "application/jsonl"]]) {
+        try {
+          if (existsSync(name)) {
+            const rel = `steps/${paths.safeStepId}.${name.endsWith(".mem.jsonl") ? "mem.jsonl" : "events.jsonl"}`;
+            recordArtifact(runDir, { path: rel, media_type: media, storage_uri: `git-ref://${rel}`, retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
+          }
+        } catch {}
+      }
       // Skip indexing empty session files (I1: no session id / other agents):
       // a 0-byte session.jsonl that never fired is not a transcript artifact.
       if (sessionText.length === 0) {
@@ -514,6 +593,7 @@ export async function recordStepTranscript(runDir, stepId, { stdout = "", sessio
       try {
         recordArtifact(runDir, { path: `steps/${paths.safeStepId}.session.jsonl`, media_type: "application/jsonl", storage_uri: `git-ref://steps/${paths.safeStepId}.session.jsonl`, retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
       } catch {}
+
     } catch {
       return { ok: true, skipped: true, reason: "session-write-failed" };
     }

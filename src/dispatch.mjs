@@ -5,6 +5,7 @@ import { AGENTS } from "./registry.mjs";
 import { cmdAdd, cmdUpdate, cmdRemove, cmdStatus } from "./commands/skills.mjs";
 import { cmdTeamSetup, cmdTeamUpdate, cmdTeamRepair } from "./commands/team.mjs";
 import { cmdFactorySetup } from "./commands/factory.mjs";
+import { cmdTrigger } from "./commands/trigger.mjs";
 import { cmdAgentRun, cmdAgentList } from "./commands/agent.mjs";
 import { cmdWorkspaceSetup, cmdWorkspaceInit, cmdWorkspaceStatus } from "./commands/workspace.mjs";
 import { cmdWorkflow } from "./commands/workflow.mjs";
@@ -167,6 +168,12 @@ async function runNewTree({ command, args, flags }, argv) {
           printTeamHelp();
           return 1;
       }
+    }
+    case "trigger": {
+      const sub = args[0] ?? "help";
+      const rest = args.slice(1);
+      const triggerArgv = argv.slice(argv.indexOf("trigger") + 1);
+      return cmdTrigger([sub, ...rest], flags, triggerArgv);
     }
     case "factory": {
       const sub = args[0] ?? "help";
@@ -347,6 +354,10 @@ export function parseArgs(argv) {
       flags.dryRun = true;
     } else if (arg === "--link") {
       flags.link = true;
+    } else if (arg === "--backend") {
+      flags.backend = rest[++i];
+    } else if (arg.startsWith("--backend=")) {
+      flags.backend = arg.slice("--backend=".length);
     } else if (arg === "--ignore-only") {
       flags.ignoreOnly = true;
     } else if (arg === "--format") {
