@@ -1,0 +1,31 @@
+{
+  "run_id": "e8507c5c",
+  "workflow_id": "factory",
+  "installed_workflow_id": null,
+  "installed_registry_root": null,
+  "status": "failed",
+  "current_step_index": 0,
+  "current_step_id": "preflight",
+  "step_results": {
+    "preflight": {
+      "type": "shell",
+      "integration": null,
+      "model": null,
+      "mode": null,
+      "options": {},
+      "input": {},
+      "output": {
+        "exit_code": 1,
+        "stdout": "",
+        "stderr": "preflight: missing: factory-intent factory-mission factory-runbook factory-runbook/scripts/bash/run-branch.sh factory-runbook/scripts/bash/open-mr.sh issue_ref-input\n"
+      },
+      "status": "failed",
+      "error": "Shell command exited with code 1. stderr: preflight: missing: factory-intent factory-mission factory-runbook factory-runbook/scripts/bash/run-branch.sh factory-runbook/scripts/bash/open-mr.sh issue_ref-input"
+    }
+  },
+  "workflow_dir": "/Users/runner/work/adlc-cli/adlc-cli/workflows/factory",
+  "created_at": "2026-12-09T11:08:51.875Z",
+  "updated_at": "2026-12-09T11:08:53.544Z",
+  "error": "Shell command exited with code 1. stderr: preflight: missing: factory-intent factory-mission factory-runbook factory-runbook/scripts/bash/run-branch.sh factory-runbook/scripts/bash/open-mr.sh issue_ref-input",
+  "run_start_sha": "c876d94985c6b00e26345b18f364a21303b8fe10"
+}
