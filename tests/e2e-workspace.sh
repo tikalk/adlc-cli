@@ -137,6 +137,43 @@ echo "$OUT" | grep -q "= backend (exists, skipping clone)" || { echo "$OUT"; fai
 echo "$OUT" | grep -q "= frontend (exists, skipping clone)" || { echo "$OUT"; fail "frontend not skipped on re-run"; }
 pass "existing modules skipped"
 
+# ── 2b. Devcontainer trigger (step 5.7): declaration fires a real `devcontainer
+# up`; re-run proves it ran (a `.devcontainer.json` declaration exists, so the
+# step is not skipped, and a stub records the invocation) ──
+echo; echo "== 2b. devcontainer trigger (step 5.7) =="
+STUBBIN="$FIX/stubbin"
+mkdir -p "$STUBBIN" "$WS/.devcontainer"
+cat > "$WS/.devcontainer/devcontainer.json" <<'EOF'
+{
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "features": {
+    "ghcr.io/devcontainers/features/terraform:1": {}
+  }
+}
+EOF
+cat > "$STUBBIN/devcontainer" <<'EOF'
+#!/bin/sh
+# Hermetic stub: records the invocation, proves terraform would install.
+echo "$@" >> "$DEVCONTAINER_STUB_LOG"
+echo "INNER: devcontainer $@"
+echo "Terraform v1.9.0"
+exit 0
+EOF
+chmod +x "$STUBBIN/devcontainer"
+export DEVCONTAINER_STUB_LOG="$FIX/devcontainer-calls.log"
+OUT="$( cd "$WS" && PATH="$STUBBIN:$PATH" node "$BIN" workspace setup )" || { echo "$OUT"; fail "setup with devcontainer declaration exited non-zero"; }
+echo "$OUT" | grep -q "devcontainer up" || { echo "$OUT"; fail "devcontainer trigger step missing from plan"; }
+[ -f "$DEVCONTAINER_STUB_LOG" ] && grep -q "up --workspace-folder" "$DEVCONTAINER_STUB_LOG" \
+  && pass "devcontainer up fired on declaration" \
+  || fail "stub devcontainer was not invoked with up --workspace-folder"
+echo "$OUT" | grep -q "Terraform" && pass "terraform install surfaced via trigger" \
+  || { echo "$OUT"; fail "terraform output missing from trigger step"; }
+# Re-run: the declaration still fires the trigger (declaration-driven, not skipped).
+OUT="$( cd "$WS" && PATH="$STUBBIN:$PATH" node "$BIN" workspace setup )" || { echo "$OUT"; fail "trigger re-run exited non-zero"; }
+[ "$(grep -c "up --workspace-folder" "$DEVCONTAINER_STUB_LOG")" -ge 2 ] \
+  && pass "trigger re-fires on re-run (declaration-driven)" \
+  || fail "trigger did not re-fire on re-run"
+
 # ── 3. Post-setup goal: direct agent run (intent ≡ agent run arg) ───────
 if [ "$SKIP_AGENT" = "--skip-agent" ]; then
   echo; echo "== 3+4. skipped (--skip-agent) =="
