@@ -17,12 +17,16 @@
 // 3 the project is not a submodule of this workspace.
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, isAbsolute } from "node:path";
 import { out, error, failure, success } from "../ui/index.mjs";
-import { isPathWithinRoot } from "./workspace.mjs";
 
 const MR_REF = /^((?:[A-Za-z0-9_][A-Za-z0-9._-]*\/)+[A-Za-z0-9_][A-Za-z0-9._-]*)!([0-9]+)$/;
 const SHA = /^[0-9a-f]{40}$/;
+
+const within = (root, p) => {
+  const r = relative(root, p);
+  return r !== "" && !r.startsWith("..") && !isAbsolute(r);
+};
 
 function git(cwd, args) {
   const r = spawnSync("git", args, { cwd, encoding: "utf-8" });
@@ -78,7 +82,7 @@ export function syncMr(root, mrRef, headSha) {
   const [, project, iid] = ref;
   const sub = listSubmodules(root).find((s) => s.url && urlMatchesProject(s.url, project));
   if (!sub) return { code: 3, message: `not a submodule of this workspace: ${mrRef}` };
-  if (!isPathWithinRoot(root, join(root, sub.path))) {
+  if (!within(root, join(root, sub.path))) {
     return { code: 2, message: `submodule path escapes the workspace: ${sub.path}` };
   }
 
@@ -92,6 +96,22 @@ export function syncMr(root, mrRef, headSha) {
   const co = git(dir, ["checkout", "--detach", headSha]);
   if (!co.ok) return { code: 1, message: `cannot check out ${headSha} in ${sub.path}: ${co.stderr}` };
   return { code: 0, path: sub.path, head: headSha };
+}
+
+// The review pod's own arguments (adlc-argo-wf review WorkflowTemplate):
+// WORKFLOW_INPUTS.issue_ref is the MR ref and TASK_INSTRUCTION carries
+// `--head <sha>`. Anything else (a mission pod's issue ref `g/p#12`, a local
+// shell) yields null, so `workspace setup` stays a no-op for it.
+export function reviewMrFromEnv(env = process.env) {
+  let ref;
+  try {
+    ref = JSON.parse(env.WORKFLOW_INPUTS || "{}").issue_ref;
+  } catch {
+    return null;
+  }
+  const head = /--head\s+([0-9a-f]{40})\b/.exec(env.TASK_INSTRUCTION || "");
+  if (typeof ref !== "string" || !MR_REF.test(ref) || !head) return null;
+  return { mrRef: ref, head: head[1] };
 }
 
 export async function cmdWorkspaceSyncMr(args) {

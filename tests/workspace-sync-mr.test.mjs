@@ -114,3 +114,58 @@ test("an MR number the child has no ref for exits 1", () => {
   assert.equal(r.status, 1);
   assert.match(r.stdout + r.stderr, /refs\/merge-requests\/99\/head/);
 });
+
+// ── startup: `workspace setup` syncs the review pod's MR ─────────────────────
+const WS_YML = `schema_version: "1.0"
+name: "T"
+version: "1.0.0"
+agent: opencode
+workspace:
+  link: false
+`;
+const setup = (ws, extra) => {
+  mkdirSync(join(ws, ".adlc"), { recursive: true });
+  writeFileSync(join(ws, ".adlc", "workspace.yml"), WS_YML);
+  return spawnSync(process.execPath, [BIN, "workspace", "setup", "-a", "opencode"], {
+    cwd: ws, env: { ...ENV, ...extra }, encoding: "utf-8" });
+};
+const podEnv = (mrRef, sha) => ({
+  WORKFLOW_INPUTS: JSON.stringify({ issue_ref: mrRef, run_id: "r", dispatch: "supervised" }),
+  TASK_INSTRUCTION: `/factory-review --pr ${mrRef} --head ${sha}`,
+});
+
+test("setup in a review pod puts the child on the MR head", () => {
+  const { ws, mrSha } = fixture();
+  const r = setup(ws, podEnv("grp/child!7", mrSha));
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mrSha);
+  assert.equal(git(ws, "diff", "--cached", "--name-only"), "", "the pin is never staged");
+});
+
+test("setup leaves a project .gitmodules does not list alone", () => {
+  const { ws, mrSha } = fixture();
+  const r = setup(ws, podEnv("grp/ws!3", mrSha));
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /nothing to sync/);
+  assert.equal(existsSync(join(ws, "child", ".git")), false);
+});
+
+test("setup ignores a mission pod's issue ref and a plain shell", () => {
+  const { ws, mrSha } = fixture();
+  for (const extra of [
+    { WORKFLOW_INPUTS: JSON.stringify({ issue_ref: "grp/child#12" }), TASK_INSTRUCTION: `x --head ${mrSha}` },
+    { WORKFLOW_INPUTS: "", TASK_INSTRUCTION: "" },
+  ]) {
+    const r = setup(ws, extra);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.doesNotMatch(r.stdout, /review MR/);
+  }
+  assert.equal(existsSync(join(ws, "child", ".git")), false);
+});
+
+test("setup fails when the child cannot be synced", () => {
+  const { ws, mrSha } = fixture();
+  const r = setup(ws, podEnv("grp/child!99", mrSha));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout + r.stderr, /refs\/merge-requests\/99\/head/);
+});
