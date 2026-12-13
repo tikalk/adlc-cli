@@ -56,23 +56,40 @@ export function urlMatchesProject(url, project) {
   // A local origin (file:// or a plain path) leaves a filesystem path, not a
   // host-less project path: match on the trailing path segments.
   if (/^(file:\/\/|\/)/i.test(url.trim())) return p === project || p.endsWith(`/${project}`);
-  return p === project;
+  // Hosted project paths (GitHub, GitLab) are case-insensitive.
+  return p.toLowerCase() === project.toLowerCase();
 }
 
-// [{ name, path, url }] for every submodule in .gitmodules, with `url` as git
-// resolves it (a relative `../x.git` against the workspace's origin).
+// A submodule URL `./x` or `../x` is relative to the workspace's origin URL,
+// the way git resolves it: each `../` drops one trailing path component.
+export function resolveSubmoduleUrl(origin, url) {
+  if (!/^\.\.?\//.test(url) || !origin) return url;
+  let base = origin.trim().replace(/\/+$/, "");
+  let rest = url;
+  for (;;) {
+    if (rest.startsWith("./")) rest = rest.slice(2);
+    else if (rest.startsWith("../")) {
+      rest = rest.slice(3);
+      base = /\/[^/]*$/.test(base) ? base.replace(/\/[^/]*$/, "") : base.replace(/:[^:]*$/, ":");
+    } else break;
+  }
+  return base.endsWith(":") ? `${base}${rest}` : `${base}/${rest}`;
+}
+
+// [{ name, path, url }] for every submodule in .gitmodules, with `url`
+// resolved against the workspace's origin. Read-only: it writes no config, so a
+// project that matches nothing leaves the workspace untouched.
 export function listSubmodules(root) {
   const r = git(root, ["config", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"]);
   if (!r.ok) return [];
+  const origin = git(root, ["remote", "get-url", "origin"]).stdout;
   const subs = [];
   for (const line of r.stdout.split("\n")) {
     const m = /^submodule\.(.+)\.path (.+)$/.exec(line);
     if (!m) continue;
     const [, name, path] = m;
-    git(root, ["submodule", "init", "--", path]);
-    let url = git(root, ["config", "--get", `submodule.${name}.url`]).stdout;
-    if (!url) url = git(root, ["config", "-f", ".gitmodules", "--get", `submodule.${name}.url`]).stdout;
-    subs.push({ name, path, url });
+    const raw = git(root, ["config", "-f", ".gitmodules", "--get", `submodule.${name}.url`]).stdout;
+    subs.push({ name, path, url: resolveSubmoduleUrl(origin, raw) });
   }
   return subs;
 }
@@ -90,6 +107,7 @@ export function syncMr(root, mrRef, headSha) {
   }
 
   const dir = join(root, sub.path);
+  git(root, ["submodule", "init", "--", sub.path]);
   if (!existsSync(join(dir, ".git"))) {
     const up = git(root, ["submodule", "update", "--init", "--", sub.path]);
     if (!up.ok) return { code: 1, message: `git submodule update failed for ${sub.path}: ${up.stderr}` };
@@ -155,8 +173,22 @@ export function reviewMrFromEnv(env = process.env) {
   return { mrRef: ref, head: head[1] };
 }
 
+// The workspace root from anywhere inside it: the superproject when run from a
+// submodule's folder, else the repository's top level. Null outside a repo.
+export function workspaceRoot(cwd) {
+  const sup = git(cwd, ["rev-parse", "--show-superproject-working-tree"]);
+  if (sup.ok && sup.stdout) return sup.stdout;
+  const top = git(cwd, ["rev-parse", "--show-toplevel"]);
+  return top.ok && top.stdout ? top.stdout : null;
+}
+
 export async function cmdWorkspaceSyncMr(args) {
-  const result = syncReviewMr(process.cwd(), args[0], args[1]);
+  const root = workspaceRoot(process.cwd());
+  if (!root) {
+    error("not inside a git workspace");
+    return 3;
+  }
+  const result = syncReviewMr(root, args[0], args[1]);
   if (result.code === 0) {
     out(`path=${result.path}`);
     out(`head=${result.head}`);

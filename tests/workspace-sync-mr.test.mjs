@@ -11,7 +11,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { projectPathOfUrl, urlMatchesProject } from "../src/commands/workspace-sync-mr.mjs";
+import { projectPathOfUrl, urlMatchesProject, resolveSubmoduleUrl } from "../src/commands/workspace-sync-mr.mjs";
 
 const BIN = fileURLToPath(new URL("../bin/adlc-cli.mjs", import.meta.url));
 const ENV = {
@@ -218,4 +218,76 @@ test("setup recognises a GitHub review pod (owner/repo#n) by its /factory-review
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /review MR/);
   assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mrSha);
+});
+
+test("hosted project paths match case-insensitively; local paths stay exact", () => {
+  assert.equal(urlMatchesProject("https://github.com/Foo/Bar.git", "foo/bar"), true);
+  assert.equal(urlMatchesProject("git@github.com:foo/bar.git", "Foo/Bar"), true);
+  assert.equal(urlMatchesProject("file:///tmp/x/Foo/Bar.git", "foo/bar"), false);
+});
+
+test("relative submodule URLs resolve against the origin the way git does", () => {
+  assert.equal(resolveSubmoduleUrl("https://h/g/ws.git", "../child.git"), "https://h/g/child.git");
+  assert.equal(resolveSubmoduleUrl("git@h:g/ws.git", "../child.git"), "git@h:g/child.git");
+  assert.equal(resolveSubmoduleUrl("https://h/g/sub/ws.git", "../../p/c.git"), "https://h/g/p/c.git");
+  assert.equal(resolveSubmoduleUrl("https://h/g/ws.git", "./x.git"), "https://h/g/ws.git/x.git");
+  assert.equal(resolveSubmoduleUrl("https://h/g/ws.git", "https://o/x.git"), "https://o/x.git");
+});
+
+test("run from a subdirectory of the workspace, it still finds the workspace root", () => {
+  const { ws, mrSha } = fixture();
+  mkdirSync(join(ws, "deep", "er"), { recursive: true });
+  const r = syncMr(join(ws, "deep", "er"), "grp/child!7", mrSha);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mrSha);
+  assert.equal(existsSync(join(ws, "deep", "er", ".adlc")), false, "nothing is created in the subdirectory");
+});
+
+test("run from a submodule's own folder, it resolves to the superproject", () => {
+  const { ws, mrSha } = fixture({ populate: true });
+  const r = syncMr(join(ws, "child"), "grp/child!7", mrSha);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mrSha);
+});
+
+test("outside any git repository it exits 3", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sync-mr-nogit-"));
+  const r = syncMr(dir, "grp/child!7", "a".repeat(40));
+  assert.equal(r.status, 3);
+});
+
+test("a project that matches nothing writes no submodule config", () => {
+  const { ws, mrSha } = fixture();
+  const r = syncMr(ws, "grp/other!7", mrSha);
+  assert.equal(r.status, 3);
+  const cfg = spawnSync("git", ["config", "--get", "submodule.child.url"], { cwd: ws, env: ENV, encoding: "utf-8" });
+  assert.equal(cfg.status, 1, "git submodule init must not have run for an unmatched project");
+});
+
+// A workspace whose .gitmodules is hostile: the entries are data, never run.
+function hostile(gitmodules) {
+  const dir = mkdtempSync(join(tmpdir(), "sync-mr-hostile-"));
+  git(dir, "init", "-q", "-b", "main");
+  writeFileSync(join(dir, ".gitmodules"), gitmodules);
+  git(dir, "add", "."); git(dir, "commit", "-qm", "x");
+  git(dir, "remote", "add", "origin", "https://h/grp/ws.git");
+  return dir;
+}
+
+test("a .gitmodules path that escapes the workspace exits 2", () => {
+  const dir = hostile('[submodule "x"]\n\tpath = ../escape\n\turl = https://h/grp/child.git\n');
+  const r = syncMr(dir, "grp/child!7", "a".repeat(40));
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.match(r.stdout + r.stderr, /escapes the workspace/);
+});
+
+test("an ext:: or file: submodule URL never matches a project and runs nothing", () => {
+  const marker = join(tmpdir(), `sync-mr-pwned-${process.pid}`);
+  const dir = hostile(
+    `[submodule "a"]\n\tpath = a\n\turl = ext::sh -c touch ${marker}\n` +
+    '[submodule "b"]\n\tpath = b\n\turl = file:///etc/passwd\n',
+  );
+  const r = syncMr(dir, "grp/child!7", "a".repeat(40));
+  assert.equal(r.status, 3, r.stdout + r.stderr);
+  assert.equal(existsSync(marker), false, "the ext:: command must not run");
 });
