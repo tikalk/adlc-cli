@@ -91,9 +91,11 @@ describe("resolveCommandPath containment", () => {
     // dotfiles like `..foo.md`, throwing outside the skip handler and crashing
     // add/update instead of skip + fail-closed.
     const dir = "/proj/.claude/commands";
-    assert.equal(resolveCommandPath(dir, "..foo.md"), `${dir}/..foo.md`);
-    assert.equal(resolveCommandPath(dir, "...md"), `${dir}/...md`);
-    assert.equal(resolveCommandPath(dir, "ok-skill.md"), `${dir}/ok-skill.md`);
+    // Portable: on Windows resolve() returns a drive-letter path, so compare
+    // via join()/relative instead of a hardcoded POSIX string.
+    assert.equal(resolveCommandPath(dir, "..foo.md"), join(dir, "..foo.md"));
+    assert.equal(resolveCommandPath(dir, "...md"), join(dir, "...md"));
+    assert.equal(resolveCommandPath(dir, "ok-skill.md"), join(dir, "ok-skill.md"));
   });
 
   it("still rejects real escapes at the resolver layer", () => {
