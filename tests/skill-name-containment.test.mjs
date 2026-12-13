@@ -22,7 +22,7 @@ import {
   chmodSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, delimiter } from "node:path";
+import { join, delimiter, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { commandFilename, isSafeSkillName, resolveCommandPath } from "../src/convert.mjs";
@@ -91,11 +91,12 @@ describe("resolveCommandPath containment", () => {
     // dotfiles like `..foo.md`, throwing outside the skip handler and crashing
     // add/update instead of skip + fail-closed.
     const dir = "/proj/.claude/commands";
-    // Portable: on Windows resolve() returns a drive-letter path, so compare
-    // via join()/relative instead of a hardcoded POSIX string.
-    assert.equal(resolveCommandPath(dir, "..foo.md"), join(dir, "..foo.md"));
-    assert.equal(resolveCommandPath(dir, "...md"), join(dir, "...md"));
-    assert.equal(resolveCommandPath(dir, "ok-skill.md"), join(dir, "ok-skill.md"));
+    // Portable: resolve() normalizes (drive letters on Windows), so expect
+    // resolve(dir, file); also assert the resolver's relative() stays inside.
+    for (const f of ["..foo.md", "...md", "ok-skill.md"]) {
+      assert.equal(resolveCommandPath(dir, f), resolve(dir, f));
+      assert.equal(relative(dir, resolveCommandPath(dir, f)), f);
+    }
   });
 
   it("still rejects real escapes at the resolver layer", () => {
