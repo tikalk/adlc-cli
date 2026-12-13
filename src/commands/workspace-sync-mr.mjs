@@ -114,7 +114,14 @@ export function checkoutOwnMr(root, mrRef, headSha) {
     return { code: 3, message: `not a submodule of this workspace: ${mrRef}` };
   }
   const rel = join(".adlc", "worktrees", `factory-review-${headSha.slice(0, 7)}`);
-  if (existsSync(join(root, rel))) return { code: 0, path: rel, head: headSha };
+  // Never reuse a checkout: an earlier review may have left it edited or stale.
+  // A new review of the same head needs a new head (push an empty commit).
+  if (existsSync(join(root, rel))) {
+    return {
+      code: 1,
+      message: `${rel} already exists (an earlier review of this head). Remove it, or push a new commit (an empty commit works) so the head changes.`,
+    };
+  }
   const fetch = git(root, ["fetch", "origin", `refs/merge-requests/${iid}/head`]);
   if (!fetch.ok) return { code: 1, message: `cannot fetch refs/merge-requests/${iid}/head: ${fetch.stderr}` };
   const add = git(root, ["worktree", "add", "--detach", rel, headSha]);

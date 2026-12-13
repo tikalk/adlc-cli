@@ -167,8 +167,17 @@ test("setup puts the workspace's own MR head in an isolated worktree, root untou
   assert.equal(existsSync(join(ws, "REVIEW.md")), false, "the MR's policy files never reach the root");
   assert.equal(existsSync(join(wt, "REVIEW.md")), true);
   assert.equal(existsSync(join(ws, "child", ".git")), false);
+});
+
+test("setup fails loudly when the own-MR worktree already exists, and leaves it alone", () => {
+  const { ws, wsMrSha } = fixture();
+  assert.equal(setup(ws, podEnv("grp/ws!3", wsMrSha)).status, 0);
+  const wt = join(ws, ".adlc", "worktrees", `factory-review-${wsMrSha.slice(0, 7)}`);
+  writeFileSync(join(wt, "scratch.txt"), "left by an earlier review\n");
   const again = setup(ws, podEnv("grp/ws!3", wsMrSha));
-  assert.equal(again.status, 0, "idempotent: a second run reuses the worktree");
+  assert.notEqual(again.status, 0, "a second review of the same head must not reuse the checkout");
+  assert.match(again.stdout + again.stderr, /already exists.*empty commit/s);
+  assert.equal(existsSync(join(wt, "scratch.txt")), true, "the existing worktree is left untouched");
 });
 
 test("setup ignores a mission pod's issue ref and a plain shell", () => {
