@@ -12,6 +12,7 @@
 //      does for entries under `workspace.git`).
 //   3. Fetch refs/merge-requests/<iid>/head inside it and check the head out
 //      detached. The parent's recorded pointer is never staged or committed.
+//   An MR of the workspace's own repo gets an isolated worktree instead.
 //
 // Exit codes: 0 synced (prints `path=` and `head=`), 1 git failed, 2 usage,
 // 3 the project is not a submodule of this workspace.
@@ -98,6 +99,35 @@ export function syncMr(root, mrRef, headSha) {
   return { code: 0, path: sub.path, head: headSha };
 }
 
+// An MR of the workspace's own repo: put its exact head in an isolated detached
+// worktree (.adlc/worktrees/factory-review-<sha7>), never in the workspace
+// root. The root stays on the base branch, so the review's policy files
+// (REVIEW.md, skills) are the base's, not the MR author's.
+export function checkoutOwnMr(root, mrRef, headSha) {
+  const ref = MR_REF.exec(mrRef || "");
+  if (!ref || !SHA.test(headSha || "")) {
+    return { code: 2, message: "usage: adlc-cli workspace sync-mr <group/project!iid> <40-char head sha>" };
+  }
+  const [, project, iid] = ref;
+  const origin = git(root, ["remote", "get-url", "origin"]);
+  if (!origin.ok || !urlMatchesProject(origin.stdout, project)) {
+    return { code: 3, message: `not a submodule of this workspace: ${mrRef}` };
+  }
+  const rel = join(".adlc", "worktrees", `factory-review-${headSha.slice(0, 7)}`);
+  if (existsSync(join(root, rel))) return { code: 0, path: rel, head: headSha };
+  const fetch = git(root, ["fetch", "origin", `refs/merge-requests/${iid}/head`]);
+  if (!fetch.ok) return { code: 1, message: `cannot fetch refs/merge-requests/${iid}/head: ${fetch.stderr}` };
+  const add = git(root, ["worktree", "add", "--detach", rel, headSha]);
+  if (!add.ok) return { code: 1, message: `cannot create ${rel} at ${headSha}: ${add.stderr}` };
+  return { code: 0, path: rel, head: headSha };
+}
+
+// Submodule first, then the workspace's own repo; 3 when it is neither.
+export function syncReviewMr(root, mrRef, headSha) {
+  const sub = syncMr(root, mrRef, headSha);
+  return sub.code === 3 ? checkoutOwnMr(root, mrRef, headSha) : sub;
+}
+
 // The review pod's own arguments (adlc-argo-wf review WorkflowTemplate):
 // WORKFLOW_INPUTS.issue_ref is the MR ref and TASK_INSTRUCTION carries
 // `--head <sha>`. Anything else (a mission pod's issue ref `g/p#12`, a local
@@ -115,7 +145,7 @@ export function reviewMrFromEnv(env = process.env) {
 }
 
 export async function cmdWorkspaceSyncMr(args) {
-  const result = syncMr(process.cwd(), args[0], args[1]);
+  const result = syncReviewMr(process.cwd(), args[0], args[1]);
   if (result.code === 0) {
     out(`path=${result.path}`);
     out(`head=${result.head}`);

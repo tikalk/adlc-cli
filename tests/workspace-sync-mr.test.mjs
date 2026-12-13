@@ -52,10 +52,15 @@ function fixture({ populate = false } = {}) {
   writeFileSync(join(wsSeed, ".gitmodules"), '[submodule "child"]\n\tpath = child\n\turl = ../child.git\n');
   git(wsSeed, "add", "."); git(wsSeed, "commit", "-qm", "ws");
   git(base, "clone", "-q", "--bare", wsSeed, join(grp, "ws.git"));
+  git(wsSeed, "checkout", "-q", "-b", "wsmr");
+  writeFileSync(join(wsSeed, "REVIEW.md"), "the MR author's own policy\n");
+  git(wsSeed, "add", "."); git(wsSeed, "commit", "-qm", "own mr");
+  const wsMrSha = git(wsSeed, "rev-parse", "HEAD");
+  git(wsSeed, "push", "-q", join(grp, "ws.git"), "wsmr:refs/merge-requests/3/head");
   const ws = join(base, "ws");
   git(base, "clone", "-q", join(grp, "ws.git"), ws);
   if (populate) git(ws, "submodule", "update", "--init", "--", "child");
-  return { ws, mainSha, mrSha };
+  return { ws, mainSha, mrSha, wsMrSha };
 }
 
 const syncMr = (ws, ...args) =>
@@ -142,12 +147,28 @@ test("setup in a review pod puts the child on the MR head", () => {
   assert.equal(git(ws, "diff", "--cached", "--name-only"), "", "the pin is never staged");
 });
 
-test("setup leaves a project .gitmodules does not list alone", () => {
+test("setup leaves a project that is neither a submodule nor the workspace alone", () => {
   const { ws, mrSha } = fixture();
-  const r = setup(ws, podEnv("grp/ws!3", mrSha));
+  const r = setup(ws, podEnv("grp/other!3", mrSha));
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /nothing to sync/);
   assert.equal(existsSync(join(ws, "child", ".git")), false);
+  assert.equal(existsSync(join(ws, ".adlc", "worktrees")), false);
+});
+
+test("setup puts the workspace's own MR head in an isolated worktree, root untouched", () => {
+  const { ws, wsMrSha } = fixture();
+  const baseHead = git(ws, "rev-parse", "HEAD");
+  const r = setup(ws, podEnv("grp/ws!3", wsMrSha));
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const wt = join(ws, ".adlc", "worktrees", `factory-review-${wsMrSha.slice(0, 7)}`);
+  assert.equal(git(wt, "rev-parse", "HEAD"), wsMrSha);
+  assert.equal(git(ws, "rev-parse", "HEAD"), baseHead, "the root stays on the base branch");
+  assert.equal(existsSync(join(ws, "REVIEW.md")), false, "the MR's policy files never reach the root");
+  assert.equal(existsSync(join(wt, "REVIEW.md")), true);
+  assert.equal(existsSync(join(ws, "child", ".git")), false);
+  const again = setup(ws, podEnv("grp/ws!3", wsMrSha));
+  assert.equal(again.status, 0, "idempotent: a second run reuses the worktree");
 });
 
 test("setup ignores a mission pod's issue ref and a plain shell", () => {
