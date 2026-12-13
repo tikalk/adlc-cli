@@ -372,3 +372,12 @@ test("a --head followed by more word characters is malformed, not accepted", () 
   assert.notEqual(r.status, 0);
   assert.match(r.stdout + r.stderr, /valid 40-hex --head/);
 });
+
+test("Windows paths (D:\\a\\grp\\ws.git) resolve and match like POSIX ones", () => {
+  assert.equal(projectPathOfUrl("D:\\a\\x\\grp\\child.git"), "a/x/grp/child");
+  assert.equal(urlMatchesProject("D:\\a\\x\\grp\\child.git", "grp/child"), true);
+  assert.equal(urlMatchesProject("D:/a/x/grp/child.git", "grp/child"), true);
+  assert.equal(urlMatchesProject("D:\\a\\x\\grp\\childish.git", "grp/child"), false);
+  assert.equal(resolveSubmoduleUrl("D:\\a\\grp\\ws.git", "../child.git"), "D:/a/grp/child.git");
+  assert.equal(urlMatchesProject(resolveSubmoduleUrl("D:\\a\\grp\\ws.git", "../child.git"), "grp/child"), true);
+});

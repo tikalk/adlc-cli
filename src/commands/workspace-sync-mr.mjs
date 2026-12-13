@@ -40,7 +40,8 @@ function git(cwd, args) {
 // ssh://git@h/g/p.git and git@h:g/p.git all give `g/p`. A file:// URL keeps its
 // absolute path (callers match it on a path suffix).
 export function projectPathOfUrl(url) {
-  let rest = url.trim();
+  // Windows paths (D:\a\grp\ws.git) use backslashes: treat them as `/`.
+  let rest = url.trim().replace(/\\/g, "/");
   const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(rest);
   if (scheme) {
     rest = rest.slice(scheme[0].length);
@@ -55,7 +56,8 @@ export function urlMatchesProject(url, project) {
   const p = projectPathOfUrl(url);
   // A local origin (file:// or a plain path) leaves a filesystem path, not a
   // host-less project path: match on the trailing path segments.
-  if (/^(file:\/\/|\/)/i.test(url.trim())) return p === project || p.endsWith(`/${project}`);
+  // (`D:/…` and `D:\…` are local paths too.)
+  if (/^(file:\/\/|\/|[a-z]:[\\/])/i.test(url.trim())) return p === project || p.endsWith(`/${project}`);
   // Hosted project paths (GitHub, GitLab) are case-insensitive.
   return p.toLowerCase() === project.toLowerCase();
 }
@@ -64,7 +66,7 @@ export function urlMatchesProject(url, project) {
 // the way git resolves it: each `../` drops one trailing path component.
 export function resolveSubmoduleUrl(origin, url) {
   if (!/^\.\.?\//.test(url) || !origin) return url;
-  let base = origin.trim().replace(/\/+$/, "");
+  let base = origin.trim().replace(/\\/g, "/").replace(/\/+$/, "");
   let rest = url;
   for (;;) {
     if (rest.startsWith("./")) rest = rest.slice(2);
