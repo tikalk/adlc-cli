@@ -687,6 +687,10 @@ export async function cmdWorkspaceSetup(args, flags) {
   // review needs no agent step to do it. An MR of the workspace's own repo gets
   // an isolated worktree with its head; any other project is left alone.
   const reviewMr = reviewMrFromEnv();
+  if (reviewMr?.error) {
+    failure(reviewMr.error);
+    return 1;
+  }
   if (reviewMr) {
     sectionHeader(`review MR ${reviewMr.mrRef}`);
     item(`$ adlc-cli workspace sync-mr ${reviewMr.mrRef} ${reviewMr.head.slice(0, 8)}`, { glyph: sym.arrow, color: "gray" });

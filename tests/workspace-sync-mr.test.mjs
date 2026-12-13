@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -290,4 +290,53 @@ test("an ext:: or file: submodule URL never matches a project and runs nothing",
   const r = syncMr(dir, "grp/child!7", "a".repeat(40));
   assert.equal(r.status, 3, r.stdout + r.stderr);
   assert.equal(existsSync(marker), false, "the ext:: command must not run");
+});
+
+test("a worktree directory deleted by hand does not block the retry", () => {
+  const { ws, wsMrSha } = fixture();
+  assert.equal(setup(ws, podEnv("grp/ws!3", wsMrSha)).status, 0);
+  const wt = join(ws, ".adlc", "worktrees", `factory-review-${wsMrSha.slice(0, 7)}`);
+  rmSync(wt, { recursive: true, force: true });
+  const again = setup(ws, podEnv("grp/ws!3", wsMrSha));
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.equal(git(wt, "rev-parse", "HEAD"), wsMrSha);
+});
+
+test("the review worktree does not dirty the workspace root", () => {
+  const { ws, wsMrSha } = fixture();
+  assert.equal(setup(ws, podEnv("grp/ws!3", wsMrSha)).status, 0);
+  // .adlc/workspace.yml is the test helper's own file; the worktree must not show.
+  assert.doesNotMatch(git(ws, "status", "--porcelain", "-uall"), /worktrees/, "the review worktree is excluded locally");
+  assert.equal(git(ws, "diff", "--cached", "--name-only"), "");
+});
+
+test("run from inside a review worktree, sync-mr resolves to the workspace, not the worktree", () => {
+  const { ws, mrSha, wsMrSha } = fixture();
+  assert.equal(setup(ws, podEnv("grp/ws!3", wsMrSha)).status, 0);
+  const wt = join(ws, ".adlc", "worktrees", `factory-review-${wsMrSha.slice(0, 7)}`);
+  const r = syncMr(wt, "grp/child!7", mrSha);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mrSha);
+  assert.equal(existsSync(join(wt, ".adlc", "worktrees")), false, "nothing nested inside the worktree");
+});
+
+test("a review pod with a malformed --head fails setup loudly instead of skipping", () => {
+  const { ws } = fixture();
+  const r = setup(ws, {
+    WORKFLOW_INPUTS: JSON.stringify({ issue_ref: "grp/child!7" }),
+    TASK_INSTRUCTION: "/factory-review --pr grp/child!7 --head abc123",
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout + r.stderr, /valid 40-hex --head/);
+  assert.equal(existsSync(join(ws, "child", ".git")), false);
+});
+
+test("a review pod whose --pr differs from issue_ref fails setup loudly", () => {
+  const { ws, mrSha } = fixture();
+  const r = setup(ws, {
+    WORKFLOW_INPUTS: JSON.stringify({ issue_ref: "grp/child!7" }),
+    TASK_INSTRUCTION: `/factory-review --pr grp/other!9 --head ${mrSha}`,
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout + r.stderr, /does not match/);
 });

@@ -18,8 +18,8 @@
 // Exit codes: 0 synced (prints `path=` and `head=`), 1 git failed, 2 usage,
 // 3 the project is not a submodule of this workspace.
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join, relative, isAbsolute } from "node:path";
+import { existsSync, readFileSync, appendFileSync, mkdirSync } from "node:fs";
+import { join, relative, isAbsolute, dirname, basename, resolve } from "node:path";
 import { out, error, failure, success } from "../ui/index.mjs";
 
 // `<group>/<project>!<iid>` (GitLab MR) or `<owner>/<repo>#<n>` (GitHub PR).
@@ -119,6 +119,21 @@ export function syncMr(root, mrRef, headSha) {
   return { code: 0, path: sub.path, head: headSha };
 }
 
+// Keep review worktrees out of `git status` without touching a tracked file:
+// the repo's local exclude list (never committed).
+function excludeLocally(root, pattern) {
+  const p = git(root, ["rev-parse", "--git-path", "info/exclude"]);
+  if (!p.ok || !p.stdout) return;
+  const file = resolve(root, p.stdout);
+  try {
+    if (existsSync(file) && readFileSync(file, "utf-8").split("\n").includes(pattern)) return;
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, `${pattern}\n`);
+  } catch {
+    // best effort: a read-only .git only leaves the worktree visible in status
+  }
+}
+
 // An MR of the workspace's own repo: put its exact head in an isolated detached
 // worktree (.adlc/worktrees/factory-review-<sha7>), never in the workspace
 // root. The root stays on the base branch, so the review's policy files
@@ -134,6 +149,9 @@ export function checkoutOwnMr(root, mrRef, headSha) {
     return { code: 3, message: `not a submodule of this workspace: ${mrRef}` };
   }
   const rel = join(".adlc", "worktrees", `factory-review-${headSha.slice(0, 7)}`);
+  // A worktree directory deleted by hand leaves a registration that blocks the
+  // next `worktree add`; prune drops only entries whose directory is gone.
+  git(root, ["worktree", "prune"]);
   // Never reuse a checkout: an earlier review may have left it edited or stale.
   // A new review of the same head needs a new head (push an empty commit).
   if (existsSync(join(root, rel))) {
@@ -146,6 +164,7 @@ export function checkoutOwnMr(root, mrRef, headSha) {
   if (!fetch.ok) return { code: 1, message: `cannot fetch ${headSha}: ${fetch.stderr}` };
   const add = git(root, ["worktree", "add", "--detach", rel, headSha]);
   if (!add.ok) return { code: 1, message: `cannot create ${rel} at ${headSha}: ${add.stderr}` };
+  excludeLocally(root, ".adlc/worktrees/");
   return { code: 0, path: rel, head: headSha };
 }
 
@@ -168,8 +187,15 @@ export function reviewMrFromEnv(env = process.env) {
   } catch {
     return null;
   }
-  const head = /^\s*\/factory-review\b[^\n]*--head\s+([0-9a-f]{40})\b/.exec(env.TASK_INSTRUCTION || "");
-  if (typeof ref !== "string" || !MR_REF.test(ref) || !head) return null;
+  const instruction = env.TASK_INSTRUCTION || "";
+  if (typeof ref !== "string" || !MR_REF.test(ref) || !/^\s*\/factory-review\b/.test(instruction)) return null;
+  // From here the pod is a review pod: a malformed pair is an error, not a skip.
+  const head = /--head\s+([0-9a-f]{40})(?![0-9a-zA-Z])/.exec(instruction);
+  if (!head) return { error: `review pod without a valid 40-hex --head in TASK_INSTRUCTION (issue_ref ${ref})` };
+  const pr = /--pr\s+(\S+)/.exec(instruction);
+  if (pr && pr[1] !== ref) {
+    return { error: `TASK_INSTRUCTION --pr ${pr[1]} does not match WORKFLOW_INPUTS issue_ref ${ref}` };
+  }
   return { mrRef: ref, head: head[1] };
 }
 
@@ -178,6 +204,10 @@ export function reviewMrFromEnv(env = process.env) {
 export function workspaceRoot(cwd) {
   const sup = git(cwd, ["rev-parse", "--show-superproject-working-tree"]);
   if (sup.ok && sup.stdout) return sup.stdout;
+  // Inside a linked worktree (a review checkout) the top level is the worktree
+  // itself; the workspace is the main worktree that owns the shared git dir.
+  const common = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (common.ok && common.stdout && basename(common.stdout) === ".git") return dirname(common.stdout);
   const top = git(cwd, ["rev-parse", "--show-toplevel"]);
   return top.ok && top.stdout ? top.stdout : null;
 }
