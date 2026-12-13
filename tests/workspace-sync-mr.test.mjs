@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -339,4 +339,36 @@ test("a review pod whose --pr differs from issue_ref fails setup loudly", () => 
   });
   assert.notEqual(r.status, 0);
   assert.match(r.stdout + r.stderr, /does not match/);
+});
+
+test("a .git/info/exclude without a final newline still gets a working entry", () => {
+  const { ws, wsMrSha } = fixture();
+  const ex = join(ws, ".git", "info", "exclude");
+  writeFileSync(ex, "# hand edited, no newline at the end\n*.tmp".trimEnd());
+  assert.equal(readFileSync(ex, "utf-8").endsWith("\n"), false);
+  assert.equal(setup(ws, podEnv("grp/ws!3", wsMrSha)).status, 0);
+  assert.ok(readFileSync(ex, "utf-8").split("\n").includes(".adlc/worktrees/"), "the entry is on its own line");
+  assert.doesNotMatch(git(ws, "status", "--porcelain", "-uall"), /worktrees/);
+});
+
+test("a workspace using a separate git dir still resolves from inside a review worktree", () => {
+  const { ws, mrSha, wsMrSha } = fixture();
+  const base = mkdtempSync(join(tmpdir(), "sync-mr-sepgit-"));
+  const ws2 = join(base, "ws");
+  git(base, "clone", "-q", "--separate-git-dir", join(base, "gitdir"), git(ws, "remote", "get-url", "origin"), ws2);
+  assert.equal(setup(ws2, podEnv("grp/ws!3", wsMrSha)).status, 0);
+  const wt = join(ws2, ".adlc", "worktrees", `factory-review-${wsMrSha.slice(0, 7)}`);
+  const r = syncMr(wt, "grp/child!7", mrSha);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(existsSync(join(wt, ".adlc", "worktrees")), false, "nothing nested inside the worktree");
+});
+
+test("a --head followed by more word characters is malformed, not accepted", () => {
+  const { ws, mrSha } = fixture();
+  const r = setup(ws, {
+    WORKFLOW_INPUTS: JSON.stringify({ issue_ref: "grp/child!7" }),
+    TASK_INSTRUCTION: `/factory-review --pr grp/child!7 --head ${mrSha}_x`,
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout + r.stderr, /valid 40-hex --head/);
 });

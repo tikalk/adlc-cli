@@ -19,7 +19,7 @@
 // 3 the project is not a submodule of this workspace.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, appendFileSync, mkdirSync } from "node:fs";
-import { join, relative, isAbsolute, dirname, basename, resolve } from "node:path";
+import { join, relative, isAbsolute, dirname, resolve } from "node:path";
 import { out, error, failure, success } from "../ui/index.mjs";
 
 // `<group>/<project>!<iid>` (GitLab MR) or `<owner>/<repo>#<n>` (GitHub PR).
@@ -126,9 +126,11 @@ function excludeLocally(root, pattern) {
   if (!p.ok || !p.stdout) return;
   const file = resolve(root, p.stdout);
   try {
-    if (existsSync(file) && readFileSync(file, "utf-8").split("\n").includes(pattern)) return;
+    const current = existsSync(file) ? readFileSync(file, "utf-8") : "";
+    if (current.split("\n").includes(pattern)) return;
     mkdirSync(dirname(file), { recursive: true });
-    appendFileSync(file, `${pattern}\n`);
+    // A hand-edited file may lack a final newline: never glue onto its last line.
+    appendFileSync(file, `${current && !current.endsWith("\n") ? "\n" : ""}${pattern}\n`);
   } catch {
     // best effort: a read-only .git only leaves the worktree visible in status
   }
@@ -190,7 +192,7 @@ export function reviewMrFromEnv(env = process.env) {
   const instruction = env.TASK_INSTRUCTION || "";
   if (typeof ref !== "string" || !MR_REF.test(ref) || !/^\s*\/factory-review\b/.test(instruction)) return null;
   // From here the pod is a review pod: a malformed pair is an error, not a skip.
-  const head = /--head\s+([0-9a-f]{40})(?![0-9a-zA-Z])/.exec(instruction);
+  const head = /--head\s+([0-9a-f]{40})(?!\w)/.exec(instruction);
   if (!head) return { error: `review pod without a valid 40-hex --head in TASK_INSTRUCTION (issue_ref ${ref})` };
   const pr = /--pr\s+(\S+)/.exec(instruction);
   if (pr && pr[1] !== ref) {
@@ -206,8 +208,20 @@ export function workspaceRoot(cwd) {
   if (sup.ok && sup.stdout) return sup.stdout;
   // Inside a linked worktree (a review checkout) the top level is the worktree
   // itself; the workspace is the main worktree that owns the shared git dir.
+  const gitDir = git(cwd, ["rev-parse", "--path-format=absolute", "--absolute-git-dir"]);
   const common = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  if (common.ok && common.stdout && basename(common.stdout) === ".git") return dirname(common.stdout);
+  if (gitDir.ok && common.ok && resolve(gitDir.stdout) !== resolve(common.stdout)) {
+    // A linked worktree. Review worktrees live at <root>/.adlc/worktrees/<name>,
+    // which gives the root whatever the repo layout (a separate git dir makes
+    // `git worktree list` name the git dir, not the working tree).
+    const top = git(cwd, ["rev-parse", "--show-toplevel"]);
+    const own = /^(.+)\/\.adlc\/worktrees\/[^/]+$/.exec(top.stdout);
+    if (top.ok && own) return own[1];
+    // Any other linked worktree: the main worktree is the first entry git lists.
+    const list = git(cwd, ["worktree", "list", "--porcelain"]);
+    const main = /^worktree (.+)$/m.exec(list.stdout);
+    if (list.ok && main) return main[1];
+  }
   const top = git(cwd, ["rev-parse", "--show-toplevel"]);
   return top.ok && top.stdout ? top.stdout : null;
 }
