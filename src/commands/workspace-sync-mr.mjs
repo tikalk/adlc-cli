@@ -1,17 +1,18 @@
-// `adlc-cli workspace sync-mr <group/project!iid> <head-sha>` — put the child
-// repo of a workspace's submodule on a merge request's exact head, so the
+// `adlc-cli workspace sync-mr <group/project!iid|#n> <head-sha>` — put the child
+// repo of a workspace's submodule on a review request's exact head (a GitLab MR
+// `!iid` or a GitHub PR `#n`), so the
 // review runs on the parent workspace's checkout (adlc-workspace#297, DW
 // onboarding ADR D7). Everything it needs is in the review pod's own arguments
 // (`/factory-review --pr <mr_ref> --head <head_sha>`): the project path, the MR
-// number and the commit. No tracker call.
+// number and the commit. No tracker call, and no provider-specific ref: the
+// head is fetched by its SHA, which GitLab and GitHub both serve.
 //
 //   1. Map the MR's project to a submodule through the workspace's
 //      .gitmodules. `.gitmodules` is the only allowlist: a project it does not
 //      list exits 3 and nothing else happens.
 //   2. Populate the submodule when startup did not (`workspace setup` already
 //      does for entries under `workspace.git`).
-//   3. Fetch refs/merge-requests/<iid>/head inside it and check the head out
-//      detached. The parent's recorded pointer is never staged or committed.
+//   3. Fetch the head SHA inside it and check it out detached. The parent's recorded pointer is never staged or committed.
 //   An MR of the workspace's own repo gets an isolated worktree instead.
 //
 // Exit codes: 0 synced (prints `path=` and `head=`), 1 git failed, 2 usage,
@@ -21,7 +22,8 @@ import { existsSync } from "node:fs";
 import { join, relative, isAbsolute } from "node:path";
 import { out, error, failure, success } from "../ui/index.mjs";
 
-const MR_REF = /^((?:[A-Za-z0-9_][A-Za-z0-9._-]*\/)+[A-Za-z0-9_][A-Za-z0-9._-]*)!([0-9]+)$/;
+// `<group>/<project>!<iid>` (GitLab MR) or `<owner>/<repo>#<n>` (GitHub PR).
+const MR_REF = /^((?:[A-Za-z0-9_][A-Za-z0-9._-]*\/)+[A-Za-z0-9_][A-Za-z0-9._-]*)[!#]([0-9]+)$/;
 const SHA = /^[0-9a-f]{40}$/;
 
 const within = (root, p) => {
@@ -78,9 +80,9 @@ export function listSubmodules(root) {
 export function syncMr(root, mrRef, headSha) {
   const ref = MR_REF.exec(mrRef || "");
   if (!ref || !SHA.test(headSha || "")) {
-    return { code: 2, message: "usage: adlc-cli workspace sync-mr <group/project!iid> <40-char head sha>" };
+    return { code: 2, message: "usage: adlc-cli workspace sync-mr <group/project!iid | owner/repo#n> <40-char head sha>" };
   }
-  const [, project, iid] = ref;
+  const [, project] = ref;
   const sub = listSubmodules(root).find((s) => s.url && urlMatchesProject(s.url, project));
   if (!sub) return { code: 3, message: `not a submodule of this workspace: ${mrRef}` };
   if (!within(root, join(root, sub.path))) {
@@ -92,8 +94,8 @@ export function syncMr(root, mrRef, headSha) {
     const up = git(root, ["submodule", "update", "--init", "--", sub.path]);
     if (!up.ok) return { code: 1, message: `git submodule update failed for ${sub.path}: ${up.stderr}` };
   }
-  const fetch = git(dir, ["fetch", "origin", `refs/merge-requests/${iid}/head`]);
-  if (!fetch.ok) return { code: 1, message: `cannot fetch refs/merge-requests/${iid}/head in ${sub.path}: ${fetch.stderr}` };
+  const fetch = git(dir, ["fetch", "origin", headSha]);
+  if (!fetch.ok) return { code: 1, message: `cannot fetch ${headSha} in ${sub.path}: ${fetch.stderr}` };
   const co = git(dir, ["checkout", "--detach", headSha]);
   if (!co.ok) return { code: 1, message: `cannot check out ${headSha} in ${sub.path}: ${co.stderr}` };
   return { code: 0, path: sub.path, head: headSha };
@@ -106,9 +108,9 @@ export function syncMr(root, mrRef, headSha) {
 export function checkoutOwnMr(root, mrRef, headSha) {
   const ref = MR_REF.exec(mrRef || "");
   if (!ref || !SHA.test(headSha || "")) {
-    return { code: 2, message: "usage: adlc-cli workspace sync-mr <group/project!iid> <40-char head sha>" };
+    return { code: 2, message: "usage: adlc-cli workspace sync-mr <group/project!iid | owner/repo#n> <40-char head sha>" };
   }
-  const [, project, iid] = ref;
+  const [, project] = ref;
   const origin = git(root, ["remote", "get-url", "origin"]);
   if (!origin.ok || !urlMatchesProject(origin.stdout, project)) {
     return { code: 3, message: `not a submodule of this workspace: ${mrRef}` };
@@ -122,8 +124,8 @@ export function checkoutOwnMr(root, mrRef, headSha) {
       message: `${rel} already exists (an earlier review of this head). Remove it, or push a new commit (an empty commit works) so the head changes.`,
     };
   }
-  const fetch = git(root, ["fetch", "origin", `refs/merge-requests/${iid}/head`]);
-  if (!fetch.ok) return { code: 1, message: `cannot fetch refs/merge-requests/${iid}/head: ${fetch.stderr}` };
+  const fetch = git(root, ["fetch", "origin", headSha]);
+  if (!fetch.ok) return { code: 1, message: `cannot fetch ${headSha}: ${fetch.stderr}` };
   const add = git(root, ["worktree", "add", "--detach", rel, headSha]);
   if (!add.ok) return { code: 1, message: `cannot create ${rel} at ${headSha}: ${add.stderr}` };
   return { code: 0, path: rel, head: headSha };
@@ -136,9 +138,11 @@ export function syncReviewMr(root, mrRef, headSha) {
 }
 
 // The review pod's own arguments (adlc-argo-wf review WorkflowTemplate):
-// WORKFLOW_INPUTS.issue_ref is the MR ref and TASK_INSTRUCTION carries
-// `--head <sha>`. Anything else (a mission pod's issue ref `g/p#12`, a local
-// shell) yields null, so `workspace setup` stays a no-op for it.
+// WORKFLOW_INPUTS.issue_ref is the review ref and TASK_INSTRUCTION is
+// `/factory-review … --head <sha>`. A GitHub PR ref (`o/r#n`) has the same
+// shape as a mission pod's issue ref, so the instruction is what tells them
+// apart. Anything else (a mission pod, a local shell) yields null, so
+// `workspace setup` stays a no-op for it.
 export function reviewMrFromEnv(env = process.env) {
   let ref;
   try {
@@ -146,7 +150,7 @@ export function reviewMrFromEnv(env = process.env) {
   } catch {
     return null;
   }
-  const head = /--head\s+([0-9a-f]{40})\b/.exec(env.TASK_INSTRUCTION || "");
+  const head = /^\s*\/factory-review\b[^\n]*--head\s+([0-9a-f]{40})\b/.exec(env.TASK_INSTRUCTION || "");
   if (typeof ref !== "string" || !MR_REF.test(ref) || !head) return null;
   return { mrRef: ref, head: head[1] };
 }

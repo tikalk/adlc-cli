@@ -2,7 +2,8 @@
 // maps an MR's project to a submodule through .gitmodules, populates it when
 // startup did not, and checks out the MR's exact head detached — without
 // staging or committing anything in the parent. Real git repos, local file
-// remotes; the child's `refs/merge-requests/<iid>/head` is made by hand.
+// remotes; the child's MR head is made by hand on `refs/merge-requests/<iid>/head`
+// (the CLI fetches it by SHA, so any provider's ref works).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -113,11 +114,21 @@ test("bad arguments exit 2", () => {
   assert.equal(syncMr(ws).status, 2);
 });
 
-test("an MR number the child has no ref for exits 1", () => {
-  const { ws, mrSha } = fixture();
-  const r = syncMr(ws, "grp/child!99", mrSha);
+const MISSING_SHA = "a".repeat(40);
+
+test("a head the remote does not have exits 1", () => {
+  const { ws } = fixture();
+  const r = syncMr(ws, "grp/child!7", MISSING_SHA);
   assert.equal(r.status, 1);
-  assert.match(r.stdout + r.stderr, /refs\/merge-requests\/99\/head/);
+  assert.match(r.stdout + r.stderr, /cannot fetch a{40}/);
+});
+
+test("a GitHub PR ref (owner/repo#n) syncs the child the same way", () => {
+  const { ws, mrSha } = fixture();
+  const r = syncMr(ws, "grp/child#7", mrSha);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, new RegExp(`head=${mrSha}`));
+  assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mrSha);
 });
 
 // ── startup: `workspace setup` syncs the review pod's MR ─────────────────────
@@ -184,6 +195,7 @@ test("setup ignores a mission pod's issue ref and a plain shell", () => {
   const { ws, mrSha } = fixture();
   for (const extra of [
     { WORKFLOW_INPUTS: JSON.stringify({ issue_ref: "grp/child#12" }), TASK_INSTRUCTION: `x --head ${mrSha}` },
+    { WORKFLOW_INPUTS: JSON.stringify({ issue_ref: "grp/child#12" }), TASK_INSTRUCTION: `/factory-mission --issue grp/child#12 --head ${mrSha}` },
     { WORKFLOW_INPUTS: "", TASK_INSTRUCTION: "" },
   ]) {
     const r = setup(ws, extra);
@@ -194,8 +206,16 @@ test("setup ignores a mission pod's issue ref and a plain shell", () => {
 });
 
 test("setup fails when the child cannot be synced", () => {
-  const { ws, mrSha } = fixture();
-  const r = setup(ws, podEnv("grp/child!99", mrSha));
+  const { ws } = fixture();
+  const r = setup(ws, podEnv("grp/child!7", MISSING_SHA));
   assert.notEqual(r.status, 0);
-  assert.match(r.stdout + r.stderr, /refs\/merge-requests\/99\/head/);
+  assert.match(r.stdout + r.stderr, /cannot fetch a{40}/);
+});
+
+test("setup recognises a GitHub review pod (owner/repo#n) by its /factory-review instruction", () => {
+  const { ws, mrSha } = fixture();
+  const r = setup(ws, podEnv("grp/child#7", mrSha));
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /review MR/);
+  assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mrSha);
 });
