@@ -7,6 +7,7 @@ import { cmdTeamSetup, cmdTeamUpdate, cmdTeamRepair } from "./commands/team.mjs"
 import { cmdFactorySetup } from "./commands/factory.mjs";
 import { cmdAgentRun, cmdAgentList } from "./commands/agent.mjs";
 import { cmdWorkspaceSetup, cmdWorkspaceInit, cmdWorkspaceStatus } from "./commands/workspace.mjs";
+import { cmdWorkspaceSyncMr } from "./commands/workspace-sync-mr.mjs";
 import { cmdWorkflow } from "./commands/workflow.mjs";
 import { cmdMcpInstall } from "./commands/mcp.mjs";
 import { cmdFormat } from "./commands/format.mjs";
@@ -213,6 +214,8 @@ async function runNewTree({ command, args, flags }, argv) {
           return cmdWorkspaceInit(rest, flags);
         case "status":
           return cmdWorkspaceStatus(rest, flags);
+        case "sync-mr":
+          return cmdWorkspaceSyncMr(rest);
         case "help":
           printWorkspaceHelp();
           return 0;

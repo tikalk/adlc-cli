@@ -270,6 +270,7 @@ export function printWorkspaceHelp() {
         ["setup [file]", "Apply workspace file (.adlc/workspace.yml, path, or URL)"],
         ["init", "Brownfield init: create .adlc/ structure, discover child repos"],
         ["status", "Audit workspace health (branch, dirty, unpushed, SHA drift)"],
+        ["sync-mr <group/project!iid> <sha>", "Put a submodule on a merge request's exact head (review from the workspace)"],
       ]),
     ]),
   );

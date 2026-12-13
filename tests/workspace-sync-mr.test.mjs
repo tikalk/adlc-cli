@@ -1,0 +1,116 @@
+// `adlc-cli workspace sync-mr` (adlc-workspace#297, DW onboarding ADR D7):
+// maps an MR's project to a submodule through .gitmodules, populates it when
+// startup did not, and checks out the MR's exact head detached — without
+// staging or committing anything in the parent. Real git repos, local file
+// remotes; the child's `refs/merge-requests/<iid>/head` is made by hand.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { projectPathOfUrl, urlMatchesProject } from "../src/commands/workspace-sync-mr.mjs";
+
+const BIN = fileURLToPath(new URL("../bin/adlc-cli.mjs", import.meta.url));
+const ENV = {
+  ...process.env,
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "protocol.file.allow",
+  GIT_CONFIG_VALUE_0: "always",
+  GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t",
+};
+const git = (cwd, ...a) => {
+  const r = spawnSync("git", a, { cwd, env: ENV, encoding: "utf-8" });
+  assert.equal(r.status, 0, `git ${a.join(" ")}: ${r.stderr}`);
+  return r.stdout.trim();
+};
+
+// grp/child.git (main + an MR head at refs/merge-requests/7/head), grp/ws.git
+// whose .gitmodules lists ../child.git, and a working clone of ws.
+function fixture({ populate = false } = {}) {
+  const base = mkdtempSync(join(tmpdir(), "sync-mr-"));
+  const grp = join(base, "grp");
+  mkdirSync(grp);
+  const seed = join(base, "seed");
+  mkdirSync(seed);
+  git(seed, "init", "-q", "-b", "main");
+  writeFileSync(join(seed, "a.txt"), "main\n");
+  git(seed, "add", "."); git(seed, "commit", "-qm", "main");
+  const mainSha = git(seed, "rev-parse", "HEAD");
+  git(base, "clone", "-q", "--bare", seed, join(grp, "child.git"));
+  git(seed, "checkout", "-q", "-b", "feat");
+  writeFileSync(join(seed, "a.txt"), "mr change\n");
+  git(seed, "commit", "-qam", "mr");
+  const mrSha = git(seed, "rev-parse", "HEAD");
+  git(seed, "push", "-q", join(grp, "child.git"), "feat:refs/merge-requests/7/head");
+
+  const wsSeed = join(base, "wsseed");
+  mkdirSync(wsSeed);
+  git(wsSeed, "init", "-q", "-b", "main");
+  git(wsSeed, "submodule", "add", "-q", "../grp/child.git", "child");
+  writeFileSync(join(wsSeed, ".gitmodules"), '[submodule "child"]\n\tpath = child\n\turl = ../child.git\n');
+  git(wsSeed, "add", "."); git(wsSeed, "commit", "-qm", "ws");
+  git(base, "clone", "-q", "--bare", wsSeed, join(grp, "ws.git"));
+  const ws = join(base, "ws");
+  git(base, "clone", "-q", join(grp, "ws.git"), ws);
+  if (populate) git(ws, "submodule", "update", "--init", "--", "child");
+  return { ws, mainSha, mrSha };
+}
+
+const syncMr = (ws, ...args) =>
+  spawnSync(process.execPath, [BIN, "workspace", "sync-mr", ...args], { cwd: ws, env: ENV, encoding: "utf-8" });
+
+test("project path of every URL form", () => {
+  for (const u of [
+    "https://gitlab.example/g/sub/p.git",
+    "git@gitlab.example:g/sub/p.git",
+    "ssh://git@gitlab.example/g/sub/p.git",
+    "https://gitlab.example/g/sub/p",
+  ]) assert.equal(projectPathOfUrl(u), "g/sub/p", u);
+  assert.equal(urlMatchesProject("https://h/g/p.git", "g/p"), true);
+  assert.equal(urlMatchesProject("https://h/evil/g/p.git", "g/p"), false);
+  assert.equal(urlMatchesProject("https://h/g/pp.git", "g/p"), false);
+  assert.equal(urlMatchesProject("file:///tmp/x/g/p.git", "g/p"), true);
+});
+
+test("an unpopulated child is cloned and put on the MR head, nothing staged", () => {
+  const { ws, mrSha } = fixture();
+  const r = syncMr(ws, "grp/child!7", mrSha);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /^path=child$/m);
+  assert.match(r.stdout, new RegExp(`^head=${mrSha}$`, "m"));
+  assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mrSha);
+  assert.equal(git(ws, "diff", "--cached", "--name-only"), "", "the pin is never staged");
+});
+
+test("a child that startup already populated at the recorded pointer is moved to the head", () => {
+  const { ws, mainSha, mrSha } = fixture({ populate: true });
+  assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mainSha);
+  const r = syncMr(ws, "grp/child!7", mrSha);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mrSha);
+  assert.equal(git(ws, "diff", "--cached", "--name-only"), "");
+});
+
+test("a project .gitmodules does not list exits 3 and touches nothing", () => {
+  const { ws, mrSha } = fixture();
+  const r = syncMr(ws, "grp/other!7", mrSha);
+  assert.equal(r.status, 3);
+  assert.match(r.stdout + r.stderr, /not a submodule of this workspace: grp\/other!7/);
+  assert.equal(existsSync(join(ws, "child", ".git")), false, "no clone for an unlisted project");
+});
+
+test("bad arguments exit 2", () => {
+  const { ws, mrSha } = fixture();
+  assert.equal(syncMr(ws, "grp/child", mrSha).status, 2);
+  assert.equal(syncMr(ws, "grp/child!7", "abc").status, 2);
+  assert.equal(syncMr(ws).status, 2);
+});
+
+test("an MR number the child has no ref for exits 1", () => {
+  const { ws, mrSha } = fixture();
+  const r = syncMr(ws, "grp/child!99", mrSha);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout + r.stderr, /refs\/merge-requests\/99\/head/);
+});
