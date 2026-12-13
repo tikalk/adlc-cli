@@ -25,7 +25,19 @@ export function redactSecrets(text, env = process.env) {
     // scheme. Multi-parameter schemes (AWS SigV4, Digest) carry credentials
     // past the first word, and over-masking an error message costs nothing.
     // A value on the next line (YAML, folded header) is masked too.
-    .replace(/\b(authorization|private-token|x-api-key)([ \t]*[:=](?:[ \t]*\r?\n)?[ \t]*)((?:bearer|basic|token|bot|digest|negotiate|apikey|key)[ \t]+)?[^\s][^\r\n]*/gi, "$1$2$3***");
+    // A `\"` followed only by JSON punctuation/whitespace to end-of-line is
+    // a one-line JSON string's closing quote (park masks state.json in
+    // place; resume parses it) — it is preserved, never masked (284).
+    // Disambiguated from Digest-style `username=\"u\"` by counting
+    // unescaped quotes: exactly one means JSON-close.
+    .replace(/\b(authorization|private-token|x-api-key)([ \t]*[:=](?:[ \t]*\r?\n)?[ \t]*)((?:bearer|basic|token|bot|digest|negotiate|apikey|key)[ \t]+)?([^\s][^\r\n]*)/gi,
+      (m, p1, p2, p3, secret) => {
+        const unescaped = [...secret.matchAll(/\\.|(\")/g)].filter((x) => x[1]).map((x) => x.index);
+        if (unescaped.length === 1 && /^[,\s}\]]*$/.test(secret.slice(unescaped[0] + 1))) {
+          return `${p1}${p2}${p3 ?? ""}***${secret.slice(unescaped[0])}`;
+        }
+        return `${p1}${p2}${p3 ?? ""}***`;
+      });
   for (const re of TOKEN_PATTERNS) out = out.replace(re, "***");
   for (const [name, value] of Object.entries(env)) {
     if (!value || value.length < 8 || !SECRET_ENV_NAME.test(name)) continue;
