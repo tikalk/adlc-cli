@@ -7,7 +7,7 @@ import { AGENTS, resolveNpxAgent, getAgent, getHookAgentConfig } from "../regist
 import { findInstalledSkills, detectAdlc, expandTilde } from "../source.mjs";
 import { spawnNpxSync, resolveSkillsPackageSpec } from "../utils/spawn.mjs";
 import { normalizePs1Scripts } from "../utils/encoding.mjs";
-import { generateCommand, commandFilename, isGenerated, removeGeneratedCommands } from "../convert.mjs";
+import { generateCommand, commandFilename, isGenerated, removeGeneratedCommands, assertSafeSkillName, resolveCommandPath } from "../convert.mjs";
 import {
   installDispatcher,
   installHooks,
@@ -178,14 +178,23 @@ export async function cmdAdd(args, flags) {
 
     let generated = 0;
     let referenceSkipped = 0;
+    let unsafeSkipped = 0;
     for (const skill of filtered) {
       if (isReferenceOnly(skill)) {
         referenceSkipped++;
         continue;
       }
-      const filename = commandFilename(skill, agent, { prefix });
+      let filename;
+      try {
+        assertSafeSkillName(skill.name, prefix);
+        filename = commandFilename(skill, agent, { prefix });
+      } catch (e) {
+        unsafeSkipped++;
+        item(`Skipped unsafe skill name "${skill.name}" (${e.message})`, { glyph: sym.failure, color: "red" });
+        continue;
+      }
       const content = generateCommand(skill, agent, { mode, prefix, source });
-      const filepath = join(absCommandsDir, filename);
+      const filepath = resolveCommandPath(absCommandsDir, filename);
       writeFileSync(filepath, content, "utf-8");
       generated++;
     }
@@ -193,6 +202,18 @@ export async function cmdAdd(args, flags) {
       glyph: sym.success,
       color: "green",
     });
+    if (unsafeSkipped > 0) {
+      item(`Skipped ${unsafeSkipped} unsafe skill name(s) (possible path traversal — nothing written)`, {
+        glyph: sym.failure,
+        color: "red",
+      });
+    }
+    if (unsafeSkipped > 0) {
+      // Fail closed: an unsafe third-party skill name means the install is
+      // not trustworthy — report it as a hard failure so automation notices.
+      failure(`skills add failed for ${agentKey}: ${unsafeSkipped} unsafe skill name(s) skipped`);
+      return 1;
+    }
     if (referenceSkipped > 0) {
       item(`Skipped ${referenceSkipped} reference-only skill(s) (no command file)`, {
         glyph: sym.info,
@@ -351,13 +372,23 @@ export async function cmdUpdate(args, flags) {
     if (!commandsDir) continue;
 
     const absCommandsDir = resolve(projectRoot, expandTilde(commandsDir));
+    mkdirSync(absCommandsDir, { recursive: true });
     let updated = 0;
     let skipped = 0;
+    let unsafeSkipped = 0;
 
     for (const skill of skills) {
+      let filename;
+      try {
+        assertSafeSkillName(skill.name, prefix);
+        filename = commandFilename(skill, agent, { prefix });
+      } catch (e) {
+        unsafeSkipped++;
+        item(`Skipped unsafe skill name "${skill.name}" (${e.message})`, { glyph: sym.failure, color: "red" });
+        continue;
+      }
+      const filepath = resolveCommandPath(absCommandsDir, filename);
       if (isReferenceOnly(skill)) {
-        const filename = commandFilename(skill, agent, { prefix });
-        const filepath = join(absCommandsDir, filename);
         if (!existsSync(filepath)) continue; // nothing to clean up — not a skip
         if (isGenerated(readFileSync(filepath, "utf-8"))) {
           rmSync(filepath);
@@ -367,8 +398,6 @@ export async function cmdUpdate(args, flags) {
         }
         continue;
       }
-      const filename = commandFilename(skill, agent, { prefix });
-      const filepath = join(absCommandsDir, filename);
 
       if (existsSync(filepath)) {
         const existing = readFileSync(filepath, "utf-8");
@@ -392,6 +421,14 @@ export async function cmdUpdate(args, flags) {
       glyph: sym.success,
       color: "green",
     });
+    if (unsafeSkipped > 0) {
+      item(`Skipped ${unsafeSkipped} unsafe skill name(s) (possible path traversal — nothing written)`, {
+        glyph: sym.failure,
+        color: "red",
+      });
+      failure(`skills update failed for ${agentKey}: ${unsafeSkipped} unsafe skill name(s) skipped`);
+      return 1;
+    }
 
     const agentHookConfig = getHookAgentConfig(agentKey);
     if (agentHookConfig) {

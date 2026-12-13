@@ -3,7 +3,7 @@
 // Supports inline mode (embeds full skill body) and wrapper mode (references skill).
 
 import { existsSync, readdirSync, readFileSync, statSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { GENERATED_HEADER, GENERATED_TEXT, SOURCE_MARKER } from "./registry.mjs";
 
 // Delete every CLI-generated command file in a directory (marker-matched only;
@@ -25,7 +25,56 @@ export function removeGeneratedCommands(absCommandsDir) {
 
 export function commandFilename(skill, agent, opts = {}) {
   const prefix = opts.prefix ? `${opts.prefix}.` : "";
-  return `${prefix}${skill.name}${agent.commands_ext}`;
+  const name = assertSafeSkillName(skill?.name, opts.prefix);
+  return `${prefix}${name}${agent.commands_ext}`;
+}
+
+// A skill `name:` comes verbatim from third-party SKILL.md frontmatter, so it
+// is untrusted input. It must be a plain filename — no separators, no `..`,
+// no absolute/UNC/drive paths — otherwise `join(commandsDir, filename)` in
+// `skills add`/`update` would write outside the project (arbitrary file
+// create/overwrite with attacker-controlled content). Rejects, never
+// rewrites: sanitizing `../../x` to `x` could overwrite a legitimate command.
+export function isSafeSkillName(name) {
+  if (typeof name !== "string") return false;
+  if (name === "" || name === "." || name === "..") return false;
+  if (name.includes("\0")) return false;
+  // Windows drives (`C:`, `C:\`) and UNC (`\\server\share`) escape even
+  // through join() — reject the colon/backslash spellings outright.
+  if (name.includes("\\") || name.includes(":")) return false;
+  if (isAbsolute(name)) return false;
+  // `basename(name) === name` fails exactly when a `/` separator is present,
+  // and rejects `..` components alongside normal subpaths.
+  if (basename(name) !== name) return false;
+  if (name === "." || name === "..") return false;
+  // Belt-and-braces: a resolved relative path must not escape after
+  // normalization (`a/../..`-style games that basename alone would pass).
+  const rel = relative(".", resolve(".", name));
+  if (rel === "" || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../")) return false;
+  return true;
+}
+
+export function assertSafeSkillName(name, prefix) {
+  if (!isSafeSkillName(prefix == null ? name : `${prefix}.${name}`) || !isSafeSkillName(name)) {
+    throw new Error(`Unsafe skill name: ${JSON.stringify(name)} is not a plain filename (possible path traversal)`);
+  }
+  return name;
+}
+
+// Resolve a command filename inside its agent commands dir and reject any
+// result that escapes it (lexical resolve + relative check — same shape as
+// the hook installer's validateSafeDestination, minus the symlink walk,
+// since the check runs before any write exists to realpath).
+export function resolveCommandPath(absCommandsDir, filename) {
+  const target = resolve(absCommandsDir, filename);
+  const rel = relative(absCommandsDir, target);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error(`Unsafe command path: ${JSON.stringify(filename)} escapes ${absCommandsDir}`);
+  }
+  if (basename(target) !== filename) {
+    throw new Error(`Unsafe command path: ${JSON.stringify(filename)} is not a plain filename`);
+  }
+  return target;
 }
 
 export function generateCommand(skill, agent, opts = {}) {
