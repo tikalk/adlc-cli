@@ -381,3 +381,13 @@ test("Windows paths (D:\\a\\grp\\ws.git) resolve and match like POSIX ones", () 
   assert.equal(resolveSubmoduleUrl("D:\\a\\grp\\ws.git", "../child.git"), "D:/a/grp/child.git");
   assert.equal(urlMatchesProject(resolveSubmoduleUrl("D:\\a\\grp\\ws.git", "../child.git"), "grp/child"), true);
 });
+
+test("UNC and mixed-case Windows origins match; POSIX local paths stay case-sensitive", () => {
+  assert.equal(urlMatchesProject("\\\\srv\\share\\grp\\child.git", "grp/child"), true);
+  assert.equal(urlMatchesProject("//srv/share/grp/child.git", "grp/child"), true);
+  assert.equal(urlMatchesProject("\\\\SRV\\Share\\Grp\\Child.git", "grp/child"), true);
+  assert.equal(urlMatchesProject("D:\\A\\Grp\\Child.git", "grp/child"), true);
+  assert.equal(urlMatchesProject("/srv/Grp/Child.git", "grp/child"), false);
+  assert.equal(urlMatchesProject("\\\\srv\\share\\grp\\childish.git", "grp/child"), false);
+  assert.equal(resolveSubmoduleUrl("\\\\srv\\share\\grp\\ws.git", "../child.git"), "//srv/share/grp/child.git");
+});

@@ -54,10 +54,15 @@ export function projectPathOfUrl(url) {
 
 export function urlMatchesProject(url, project) {
   const p = projectPathOfUrl(url);
-  // A local origin (file:// or a plain path) leaves a filesystem path, not a
-  // host-less project path: match on the trailing path segments.
-  // (`D:/…` and `D:\…` are local paths too.)
-  if (/^(file:\/\/|\/|[a-z]:[\\/])/i.test(url.trim())) return p === project || p.endsWith(`/${project}`);
+  const u = url.trim().replace(/\\/g, "/");
+  // A local origin (file://, a plain path, `D:/…`, a UNC `//srv/share/…`)
+  // leaves a filesystem path, not a host-less project path: match on the
+  // trailing path segments.
+  if (/^(file:\/\/|\/|[a-z]:\/)/i.test(u)) {
+    // Windows paths (drive letter or UNC) are case-insensitive.
+    if (/^([a-z]:\/|\/\/(?!\/))/i.test(u)) return p.toLowerCase() === project.toLowerCase() || p.toLowerCase().endsWith(`/${project.toLowerCase()}`);
+    return p === project || p.endsWith(`/${project}`);
+  }
   // Hosted project paths (GitHub, GitLab) are case-insensitive.
   return p.toLowerCase() === project.toLowerCase();
 }
