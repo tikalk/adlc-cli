@@ -185,16 +185,17 @@ export async function cmdAdd(args, flags) {
         continue;
       }
       let filename;
+      let filepath;
       try {
         assertSafeSkillName(skill.name, prefix);
         filename = commandFilename(skill, agent, { prefix });
+        filepath = resolveCommandPath(absCommandsDir, filename);
       } catch (e) {
         unsafeSkipped++;
         item(`Skipped unsafe skill name "${skill.name}" (${e.message})`, { glyph: sym.failure, color: "red" });
         continue;
       }
       const content = generateCommand(skill, agent, { mode, prefix, source });
-      const filepath = resolveCommandPath(absCommandsDir, filename);
       writeFileSync(filepath, content, "utf-8");
       generated++;
     }
@@ -379,15 +380,16 @@ export async function cmdUpdate(args, flags) {
 
     for (const skill of skills) {
       let filename;
+      let filepath;
       try {
         assertSafeSkillName(skill.name, prefix);
         filename = commandFilename(skill, agent, { prefix });
+        filepath = resolveCommandPath(absCommandsDir, filename);
       } catch (e) {
         unsafeSkipped++;
         item(`Skipped unsafe skill name "${skill.name}" (${e.message})`, { glyph: sym.failure, color: "red" });
         continue;
       }
-      const filepath = resolveCommandPath(absCommandsDir, filename);
       if (isReferenceOnly(skill)) {
         if (!existsSync(filepath)) continue; // nothing to clean up — not a skip
         if (isGenerated(readFileSync(filepath, "utf-8"))) {

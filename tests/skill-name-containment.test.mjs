@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { join, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
-import { commandFilename, isSafeSkillName } from "../src/convert.mjs";
+import { commandFilename, isSafeSkillName, resolveCommandPath } from "../src/convert.mjs";
 import { getAgent } from "../src/registry.mjs";
 
 const exec = promisify(execFile);
@@ -82,6 +82,25 @@ describe("commandFilename containment", () => {
     const agent = getAgent("opencode");
     assert.equal(commandFilename({ name: "team-setup" }, agent, {}), "team-setup.md");
     assert.equal(commandFilename({ name: "team-setup" }, agent, { prefix: "adlc" }), "adlc.team-setup.md");
+  });
+});
+
+describe("resolveCommandPath containment", () => {
+  it("keeps dot-leading filenames inside the dir (no uncaught crash)", () => {
+    // Regression: an earlier `rel.startsWith("..")` check false-positived on
+    // dotfiles like `..foo.md`, throwing outside the skip handler and crashing
+    // add/update instead of skip + fail-closed.
+    const dir = "/proj/.claude/commands";
+    assert.equal(resolveCommandPath(dir, "..foo.md"), `${dir}/..foo.md`);
+    assert.equal(resolveCommandPath(dir, "...md"), `${dir}/...md`);
+    assert.equal(resolveCommandPath(dir, "ok-skill.md"), `${dir}/ok-skill.md`);
+  });
+
+  it("still rejects real escapes at the resolver layer", () => {
+    const dir = "/proj/.claude/commands";
+    assert.throws(() => resolveCommandPath(dir, "../../outside/pwned.md"), /escapes/);
+    assert.throws(() => resolveCommandPath(dir, "/abs.md"), /escapes/);
+    assert.throws(() => resolveCommandPath(dir, "../up.md"), /escapes/);
   });
 });
 

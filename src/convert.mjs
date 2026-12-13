@@ -68,7 +68,10 @@ export function assertSafeSkillName(name, prefix) {
 export function resolveCommandPath(absCommandsDir, filename) {
   const target = resolve(absCommandsDir, filename);
   const rel = relative(absCommandsDir, target);
-  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+  // Segment-aware escape check: `..foo.md` is a dotfile inside the dir
+  // (rel `..foo.md`), only `..` / `../…` / `..\…` actually escape.
+  // A bare `startsWith("..")` false-positives on such dotfiles.
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel)) {
     throw new Error(`Unsafe command path: ${JSON.stringify(filename)} escapes ${absCommandsDir}`);
   }
   if (basename(target) !== filename) {
