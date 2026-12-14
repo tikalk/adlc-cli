@@ -68,6 +68,7 @@ export function printCliHelp() {
         ["team update", "Git pull + skills update + confidence update"],
         ["team repair", "Validate and repair team-ai-directives state"],
         ["factory setup [--provider <p>] -a <agent>", "Configure factory tracker provider"],
+        ["trigger render --backend argo-events", "Render trigger bindings to backend values"],
         ['agent run "<task>" [flags]', "Run a coding agent headlessly with a task"],
         ["agent list", "List supported agents + run profiles"],
         ["workspace setup [file]", "Apply workspace file (git modules, skills, commands, goal)"],
@@ -203,6 +204,20 @@ export function printTeamHelp() {
     ]),
   );
   out(section("More", [tint("Run 'adlc-cli help' for the full list.", "gray")]));
+  out("");
+}
+
+export function printTriggerHelp() {
+  out("");
+  out(section("Usage", [tint("adlc-cli trigger <command> [flags]", "bold")]));
+  out(
+    section("Commands", [
+      ...pairs([
+        ["render --backend argo-events", "Render factory.triggers to argo-events collector values"],
+        ["help", "Show this help"],
+      ]),
+    ]),
+  );
   out("");
 }
 
