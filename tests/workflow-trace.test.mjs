@@ -19,6 +19,7 @@ import { join, dirname } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { WorkflowEngine, RunStatus } from "../src/workflow/engine.mjs";
+import { StepContext } from "../src/workflow/base.mjs";
 import { STEP_REGISTRY } from "../src/workflow/registry.mjs";
 import { stateStart, stateAdvance, statePause } from "../src/workflow/state.mjs";
 import { parkRun, restoreRun } from "../src/workflow/refs.mjs";
@@ -27,6 +28,7 @@ import {
   appendTraceEvent,
   recordArtifact,
   tracePaths,
+  transcriptPaths,
 } from "../src/workflow/trace.mjs";
 
 const temps = [];
@@ -846,4 +848,100 @@ test("redactSecrets stays linear on long letter runs", async () => {
   const t0 = Date.now();
   redactSecrets(big);
   assert.ok(Date.now() - t0 < 1000, "2MB single-letter redact under 1s");
+});
+
+test("G1: shell step does not write session.jsonl even after an agent session", async () => {
+  const { captureStepTranscript } = await import("../src/workflow/steps/agent.mjs");
+  const dir = tempDir("g1-shell-no-session-");
+  const runDirPath = runDir(dir, "run-shell-no-sess");
+  mkdirSync(runDirPath, { recursive: true });
+  const dumpCalls = [];
+  const res = await captureStepTranscript({
+    projectRoot: dir,
+    runId: "run-shell-no-sess",
+    stepId: "compile",
+    stdout: "hello\n",
+    sessionId: null,
+    sessionDump: async (id) => {
+      dumpCalls.push(id);
+      return [{ text: "should-not-appear" }];
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(dumpCalls.length, 0, "sessionDump not called when sessionId is null");
+  assert.ok(existsSync(join(runDirPath, "steps", "compile.stdout.log")));
+  assert.ok(!existsSync(join(runDirPath, "steps", "compile.session.jsonl")), "shell step must not create session.jsonl");
+});
+
+test("G1: captureStepTranscript uses captured session id when provided", async () => {
+  const { captureStepTranscript } = await import("../src/workflow/steps/agent.mjs");
+  const dir = tempDir("g1-captured-sess-");
+  const runDirPath = runDir(dir, "run-captured");
+  mkdirSync(runDirPath, { recursive: true });
+  const dumpCalls = [];
+  const res = await captureStepTranscript({
+    projectRoot: dir,
+    runId: "run-captured",
+    stepId: "s1",
+    stdout: "out\n",
+    sessionId: "captured-ses-abc",
+    sessionDump: async (id) => {
+      dumpCalls.push(id);
+      return [{ text: "captured content" }];
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(dumpCalls, ["captured-ses-abc"]);
+  assert.ok(readFileSync(join(runDirPath, "steps", "s1.session.jsonl"), "utf-8").includes("captured content"));
+});
+
+test("G1: dumpAgentSession returns [] when sessionId is null and no projectRoot", async () => {
+  const { dumpAgentSession } = await import("../src/workflow/trace.mjs");
+  const calls = [];
+  const rows = await dumpAgentSession(null, {
+    query: async (dbPath, sessionId) => {
+      calls.push([dbPath, sessionId]);
+      return [{ type: "assistant", content: [{ type: "text", text: "fallback" }] }];
+    },
+  });
+  assert.equal(calls.length, 0, "custom query not called without projectRoot");
+  assert.equal(rows.length, 0);
+});
+
+test("G1: dumpAgentSession falls back to directory-scoped session when sessionId is null", async (t) => {
+  const { dumpAgentSession } = await import("../src/workflow/trace.mjs");
+  // Probe sqlite3 availability; skip on platforms without it (Windows CI).
+  let sqlite3Available = false;
+  try {
+    execFileSync("sqlite3", [":memory:", "SELECT 1"], { encoding: "utf-8" });
+    sqlite3Available = true;
+  } catch {
+    sqlite3Available = false;
+  }
+  if (!sqlite3Available) {
+    t.skip("sqlite3 not available on this platform");
+    return;
+  }
+  // Create a temp DB with session_v2 so the fallback has something to query.
+  const tmpDb = join(tmpdir(), `test-fallback-${Date.now()}.db`);
+  const projectRoot = "/fake/project";
+  const nowMs = Date.now();
+  execFileSync("sqlite3", [tmpDb, `CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, time_created INTEGER NOT NULL); INSERT INTO session_v2 VALUES ('fallback-sess-42', '${projectRoot.replace(/'/g, "''")}', ${nowMs});`]);
+  try {
+    const calls = [];
+    const rows = await dumpAgentSession(null, {
+      projectRoot,
+      dbPath: tmpDb,
+      query: async (dbPath, sessionId) => {
+        calls.push([dbPath, sessionId]);
+        return [{ type: "assistant", content: [{ type: "text", text: "fallback" }] }];
+      },
+    });
+    assert.equal(calls.length, 1, "custom query called once");
+    assert.equal(calls[0][1], "fallback-sess-42", "resolved to directory-scoped session id");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].text, "fallback");
+  } finally {
+    try { rmSync(tmpDb); } catch {}
+  }
 });
