@@ -51,11 +51,11 @@ export function tracePaths(runDir) {
 }
 
 // 299 step 1: burst visibility. A tiny interval sampler appends one JSON
-// row per tick — container memory + opencode RSS — next to the step's
+// row per tick — container memory + agent-child RSS — next to the step's
 // transcript files, so the next OOM can be matched to what the agent did.
 // Fail-soft: every error yields {ok:true}; a dead sampler stops rows, never
-// the step. The default reader is best-effort (cgroup v2 + own RSS); tests
-// inject `read`.
+// the step. The default reader is best-effort (cgroup v2 + /proc pid RSS
+// with own-RSS fallback); tests inject `read`.
 export function memPaths(runDir, stepId) {
   const safe = String(stepId ?? "step").replace(/[^A-Za-z0-9._-]+/g, "_");
   return {
@@ -76,28 +76,52 @@ export function startEventTee(runDir, stepId) {
   const path = memPaths(runDir, stepId).eventsJsonl;
   const tee = (line) => {
     if (closed) return;
+    const row = JSON.stringify({ t: new Date().toISOString(), line: String(line ?? "") });
+    // H1: the pod log survives an OOM kill — mirror first, so a capped file
+    // still leaves the burst window in the log (the log is outside the ref).
+    try { process.stderr.write(`[adlc agent-event] ${row}\n`); } catch {}
     try {
       try {
         if (statSync(path).size >= TRANSCRIPT_MAX_FILE_BYTES) return;
       } catch {}
-      appendFileSync(path, JSON.stringify({ t: new Date().toISOString(), line: String(line ?? "") }) + "\n", "utf-8");
+      appendFileSync(path, row + "\n", "utf-8");
     } catch {}
   };
   tee.close = async () => { closed = true; };
   return tee;
 }
 
-export function startMemSampler(runDir, stepId, { intervalMs = 5000, read = defaultMemRead } = {}) {
+// H2: the number that matters is the AGENT child's RSS, not adlc-cli's.
+// /proc read by pid (Linux-only; null elsewhere or for a dead pid, and the
+// sampler falls back to our own RSS so the row keeps a number). Tests inject
+// `read` for determinism; production passes the spawned pid via `agentPid`.
+export function readAgentRssMb(pid) {
+  try {
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    const status = readFileSync(`/proc/${pid}/status`, "utf-8");
+    const m = status.match(/^VmRSS:\s+(\d+)\s*kB$/m);
+    return m ? Math.round(Number(m[1]) / 1024) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function startMemSampler(runDir, stepId, { intervalMs = 5000, read, agentPid } = {}) {
+  const readRow = read ?? (() => defaultMemRead(agentPid));
   let timer = null;
   try {
     mkdirSync(join(runDir, STEPS_DIR), { recursive: true });
     const path = memPaths(runDir, stepId).memJsonl;
     timer = setInterval(() => {
       try {
-        const s = read();
+        const s = readRow();
         if (!s) return;
+        const row = JSON.stringify({ t: new Date().toISOString(), containerMb: s.containerMb ?? null, agentRssMb: s.agentRssMb ?? null });
+        // H1: same mirror as the event tee, before the ref-cap check — the
+        // log keeps rows even when the ref budget is spent.
+        try { process.stderr.write(`[adlc mem-sample] ${row}\n`); } catch {}
         if (transcriptBytesUsed(runDir) >= TRANSCRIPT_MAX_REF_BYTES) return;
-        appendFileSync(path, JSON.stringify({ t: new Date().toISOString(), containerMb: s.containerMb ?? null, agentRssMb: s.agentRssMb ?? null }) + "\n", "utf-8");
+        appendFileSync(path, row + "\n", "utf-8");
       } catch {}
     }, intervalMs);
     if (timer.unref) timer.unref();
@@ -105,14 +129,16 @@ export function startMemSampler(runDir, stepId, { intervalMs = 5000, read = defa
   return async () => { try { if (timer) clearInterval(timer); } catch {} };
 }
 
-function defaultMemRead() {
+function defaultMemRead(agentPid) {
   let containerMb = null;
   try {
     containerMb = Math.round(Number(readFileSync("/sys/fs/cgroup/memory.current", "utf-8")) / 1048576);
   } catch {}
+  // The agent child is the burst suspect; our own RSS is only the fallback
+  // (non-Linux, or the child already reaped — never a null row).
   let agentRssMb = null;
   try {
-    agentRssMb = Math.round(process.memoryUsage().rss / 1048576);
+    agentRssMb = readAgentRssMb(agentPid) ?? Math.round(process.memoryUsage().rss / 1048576);
   } catch {}
   return { containerMb, agentRssMb };
 }
