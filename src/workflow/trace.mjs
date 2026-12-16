@@ -442,22 +442,57 @@ function markTrimmed(runDir) {
   } catch {}
 }
 
-// Opencode session dump scoped by ADLC_AGENT_SESSION_ID (plan step seam):
+// Opencode session dump scoped by session ID (plan step seam):
 // rows come from the session store; only assistant texts are kept, via the
 // existing audit.mjs extractor. Fail-soft — any store error yields [].
-export async function dumpAgentSession(sessionId, { query = defaultSessionQuery, dbPath } = {}) {
-  if (!sessionId) return [];
+// When sessionId is null/empty or yields no rows, falls back to the latest
+// session in the same project directory (time-window query, ADR-session-
+// identity-resolution-for-opencode-transcript-dumps).
+export async function dumpAgentSession(sessionId, { projectRoot, query = defaultSessionQuery, dbPath } = {}) {
   let rows;
-  try {
-    rows = await query(dbPath, sessionId);
-  } catch {
-    return [];
+  if (sessionId) {
+    try {
+      rows = await query(dbPath, sessionId);
+    } catch {
+      rows = null;
+    }
+  }
+  // Fallback: if no rows and we know the project directory, query by directory
+  // + recent time window instead of trusting a global "latest".
+  if ((!rows || rows.length === 0) && projectRoot) {
+    try {
+      const fallbackId = resolveSessionByDirectory(dbPath, projectRoot);
+      if (fallbackId) rows = await query(dbPath, fallbackId);
+    } catch {
+      rows = null;
+    }
   }
   const out = [];
   for (const row of rows ?? []) {
     for (const text of extractAssistantTexts(row)) out.push({ text });
   }
   return out;
+}
+
+// Query session_v2 by project directory, returning the most recent session id
+// in that directory within the last 5 minutes. Returns null when unreachable.
+function resolveSessionByDirectory(dbPath, projectRoot) {
+  const resolved =
+    dbPath ??
+    join(homedir() ?? "~", ".local", "share", "opencode", "opencode.db");
+  // Look back 24 hours so long-running plan/implement steps (often > 5 min)
+  // are still found. The directory scope already isolates this project;
+  // ordering by time_created DESC keeps the most recent session.
+  const sinceMs = Date.now() - 24 * 60 * 60 * 1000;
+  const sql = `SELECT id FROM session_v2 WHERE directory = '${String(projectRoot).replace(/'/g, "''")}' AND time_created >= ${sinceMs} ORDER BY time_created DESC LIMIT 1`;
+  let raw;
+  try {
+    raw = execFileSync("sqlite3", [resolved, sql], { encoding: "utf-8" });
+  } catch {
+    return null;
+  }
+  const id = String(raw ?? "").trim();
+  return id || null;
 }
 
 // Default opencode sqlite lookup: session_message rows for one session id.
@@ -611,7 +646,6 @@ export async function recordStepTranscript(runDir, stepId, { stdout = "", sessio
       // Skip indexing empty session files (I1: no session id / other agents):
       // a 0-byte session.jsonl that never fired is not a transcript artifact.
       if (sessionText.length === 0) {
-        try { writeFileSync(paths.sessionJsonl, ""); } catch {}
         return { ok: true, skipped: true, reason: "empty-session" };
       }
       writeFileSync(paths.sessionJsonl, sessionText);
