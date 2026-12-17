@@ -15,6 +15,7 @@ import { isAbsolute, join } from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { homedir } from "node:os";
+import { devcontainerHome } from "../utils/devcontainer-exec.mjs";
 import { RunStatus } from "./base.mjs";
 import { redactSecrets } from "./redact.mjs";
 import { readAgent } from "../utils/init-options.mjs";
@@ -465,11 +466,12 @@ export async function dumpAgentSession(sessionId, { query = defaultSessionQuery,
 function defaultSessionQuery(dbPath, sessionId) {
   const resolved =
     dbPath ??
-    join(homedir() ?? "~", ".local", "share", "opencode", "opencode.db");
+    join(devcontainerHome() ?? homedir() ?? "~", ".local", "share", "opencode", "opencode.db");
   const sql = `SELECT data FROM session_message WHERE session_id = '${String(sessionId).replace(/'/g, "''")}' AND type = 'assistant' ORDER BY seq DESC LIMIT 4000`;
   let raw;
   try {
-    raw = execFileSync("sqlite3", ["-json", resolved, sql], { encoding: "utf-8" });
+    // stderr dropped: a devcontainer without sqlite3 is fine (fail-soft).
+    raw = execFileSync("sqlite3", ["-json", resolved, sql], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
   } catch {
     return [];
   }

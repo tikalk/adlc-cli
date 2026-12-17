@@ -23,6 +23,7 @@ import {
   printFormatHelp,
   printHelp,
 } from "./help.mjs";
+import { activateDevcontainer, devcontainerWanted } from "./utils/devcontainer-exec.mjs";
 import { setColorMode, out, err, style, combine } from "./ui/index.mjs";
 import {
   resolveProvider,
@@ -39,7 +40,7 @@ const { version: VERSION } = createRequire(import.meta.url)("../package.json");
 export async function dispatch(argv, mode = "legacy") {
   const parsed = parseArgs(argv);
   applyColorMode(argv, parsed.flags);
-  return mode === "cli" ? runNewTree(parsed, argv) : runLegacyTree(parsed);
+  return mode === "cli" ? runNewTree(parsed, argv) : runLegacyTree(parsed, argv);
 }
 
 // `--format json` output is a machine contract (ADR-406 freezes the JSONL
@@ -66,7 +67,47 @@ function requestsJsonFormat(argv) {
   return false;
 }
 
-function runLegacyTree({ command, args, flags }) {
+// Commands that start agents, skills or project commands. `workspace setup`
+// is not here: it enters the devcontainer itself, right after `up`.
+const DEVCONTAINER_COMMANDS = {
+  run: null, // every form
+  agent: ["run"],
+  workflow: ["run", "resume"],
+  skills: ["add", "update", "remove"],
+  team: ["setup", "update", "repair"],
+  factory: ["setup"],
+  workspace: ["init", "status"],
+};
+const LEGACY_DEVCONTAINER_COMMANDS = ["add", "upgrade", "remove"];
+
+// Returns false when the command must not start.
+function enterDevcontainer({ command, args, flags }, argv, legacy) {
+  if (legacy) {
+    if (!LEGACY_DEVCONTAINER_COMMANDS.includes(command)) return true;
+  } else {
+    if (!Object.hasOwn(DEVCONTAINER_COMMANDS, command)) return true;
+    const subs = DEVCONTAINER_COMMANDS[command];
+    if (subs && !subs.includes(args[0] ?? (command === "workspace" ? "status" : ""))) return true;
+  }
+  // A global install targets the host's home directory.
+  if (flags.dryRun || flags.global || argv.includes("--help") || argv.includes("-h")) return true;
+  const projectRoot = process.cwd();
+  if (!devcontainerWanted(projectRoot)) return true;
+  const result = activateDevcontainer({ projectRoot });
+  if (result.ok) return true;
+  // A workflow's agent and checks must never move to the host unnoticed.
+  if (command === "workflow" && process.platform !== "win32") {
+    console.error(
+      `Error: ${result.error}. Run 'adlc-cli workspace setup' first, or set ADLC_DEVCONTAINER=off to run on the host.`
+    );
+    return false;
+  }
+  console.error(`Warning: ${result.error}; commands run on the host.`);
+  return true;
+}
+
+function runLegacyTree({ command, args, flags }, argv) {
+  if (!enterDevcontainer({ command, args, flags }, argv, true)) return 1;
   switch (command) {
     case "add":
       return cmdAdd(args, flags);
@@ -128,6 +169,7 @@ async function runNewTree({ command, args, flags }, argv) {
     }
     return handler({ command, args, flags, argv });
   }
+  if (!enterDevcontainer({ command, args, flags }, argv, false)) return 1;
   switch (command) {
     case "skills": {
       const sub = args[0] ?? "status";

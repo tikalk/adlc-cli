@@ -93,6 +93,20 @@ steps (git, dirs) run directly; agent-led steps go through `agent run`.
 provider path refuses `--dry-run` rather than provisioning a workspace just to
 preview it.
 
+#### Devcontainer
+
+When the project has `.devcontainer/devcontainer.json` or `.devcontainer.json`, `workspace setup` runs `devcontainer up`.
+From then on, agents, skill installs, scripts and workflow steps run inside the devcontainer.
+
+- Later commands (`agent run`, `workflow run`/`resume`, `skills add`, `team setup`, …) run there too. Start them from the project root.
+- **The devcontainer must provide** `bash`, Node with `npx`, and the agent CLI with its config. Setup stops and lists what is missing.
+- **On the host:** git that adlc-cli runs itself, `--global` installs, and calls whose working directory is outside the project.
+- **Environment variables** are all forwarded, tokens included, except host-specific ones such as `PATH` and `HOME`. Commands already got all of them on the host. They are passed as `--remote-env` arguments, so they show in process listings while a command runs. Both points are to be revisited.
+- **If it is not running,** `workflow run` and `workflow resume` fail. Other commands warn and run on the host.
+- **Paths:** the project's host path also works inside. If the image already uses that path, set `workspaceFolder` and `workspaceMount` to it in `devcontainer.json`.
+- **Opt out:** `ADLC_DEVCONTAINER=off` runs everything on the host.
+- **Windows hosts:** commands still run on the host.
+
 ### Provider transport (remote workspaces)
 
 `workspace setup`, `agent run`, `workflow run`, and `workflow resume` accept
