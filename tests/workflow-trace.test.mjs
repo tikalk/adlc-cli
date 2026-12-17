@@ -13,7 +13,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, existsSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -452,6 +452,199 @@ test("I-2: finalize refreshes manifest head_sha when steps moved the repo HEAD",
 });
 
 // ── M25 G1 transcript producer contract (RED: producer missing) ──────────
+
+test("126-H1: mem sampler mirrors rows to stderr so a killed pod keeps them", async () => {
+  const { startMemSampler } = await import("../src/workflow/trace.mjs");
+  const dir = tempDir("126h1-");
+  const runDirPath = runDir(dir, "h1");
+  mkdirSync(runDirPath, { recursive: true });
+  const errLines = [];
+  const origErr = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk) => { errLines.push(String(chunk)); return true; };
+  try {
+    const stop = startMemSampler(runDirPath, "stepH", { intervalMs: 10, read: () => ({ containerMb: 7500, agentRssMb: 60 }) });
+    await new Promise((r) => setTimeout(r, 35));
+    await stop();
+  } finally {
+    process.stderr.write = origErr;
+  }
+  const memLines = errLines.filter((l) => l.includes("mem-sample"));
+  assert.ok(memLines.length >= 1, "expected at least one stderr mem row, got: " + JSON.stringify(errLines.slice(0, 3)));
+  const row = JSON.parse(memLines[0].replace(/^.*mem-sample\] /, ""));
+  assert.equal(row.containerMb, 7500);
+  assert.ok(typeof row.t === "string");
+});
+
+test("126-H1: event tee mirrors lines to stderr so a killed pod keeps them", async () => {
+  const { startEventTee } = await import("../src/workflow/trace.mjs");
+  const dir = tempDir("126h1e-");
+  const runDirPath = runDir(dir, "h1e");
+  mkdirSync(runDirPath, { recursive: true });
+  const errLines = [];
+  const origErr = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk) => { errLines.push(String(chunk)); return true; };
+  let tee;
+  try {
+    tee = startEventTee(runDirPath, "stepE");
+    tee("agent did burst-thing");
+  } finally {
+    if (tee) await tee.close();
+    process.stderr.write = origErr;
+  }
+  const evLines = errLines.filter((l) => l.includes("agent-event"));
+  assert.equal(evLines.length, 1);
+  const row = JSON.parse(evLines[0].replace(/^.*agent-event\] /, ""));
+  assert.equal(row.line, "agent did burst-thing");
+});
+
+test("126-H2: sampler reads the agent child RSS, not adlc-cli's own", async () => {
+  // RED: defaultMemRead uses process.memoryUsage().rss (ours, ~80Mi during a
+  // 6Gi agent burst) — the row must name the spawned agent process instead.
+  const { startMemSampler, memPaths, readAgentRssMb } = await import("../src/workflow/trace.mjs");
+  assert.equal(readAgentRssMb(987654321), null, "dead pid yields null, never throws");
+  assert.equal(readAgentRssMb(-1), null, "bad pid yields null, never throws");
+  const selfMb = readAgentRssMb(process.pid);
+  if (selfMb !== null) {
+    // /proc present: reading our own pid must match our own RSS closely.
+    const ownMb = Math.round(process.memoryUsage().rss / 1048576);
+    assert.ok(Math.abs(selfMb - ownMb) <= 10, `pid read ${selfMb} vs own ${ownMb}`);
+  }
+  // Wiring: a sampler bound to a dead pid falls back to own RSS, never null.
+  const dir = tempDir("126h2-");
+  const runDirPath = runDir(dir, "h2");
+  mkdirSync(runDirPath, { recursive: true });
+  const stop = startMemSampler(runDirPath, "stepH", { intervalMs: 10, agentPid: 987654321 });
+  await new Promise((r) => setTimeout(r, 35));
+  await stop();
+  const rows = readFileSync(memPaths(runDirPath, "stepH").memJsonl, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(rows.length >= 1);
+  assert.ok(typeof rows[0].agentRssMb === "number", "fallback keeps a number, got " + JSON.stringify(rows[0]));
+});
+
+test("126-H3: agent-step event tee redacts with the full spawn env", { skip: process.platform === "win32" }, async () => {
+  // RED: onLine redacts with runEnv only (~7 ADLC_* vars); a password in the
+  // agent's full env lands cleartext in the indexed events leg. Shell steps
+  // already redact with {...process.env, ...env} — agent steps must match.
+  const secret = "hunter2-secret-value-9";
+  const bin = tempDir("126h3-bin-");
+  const script = join(bin, "opencode");
+  writeFileSync(script, `#!${process.execPath}\nconsole.log("leaked: ${secret}");\nconsole.log(JSON.stringify({type:"text",text:"done"}));\n`);
+  chmodSync(script, 0o755);
+  const dir = tempDir("126h3-repo-");
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+  const wfPath = join(tempDir("126h3-wf-"), "workflow.yml");
+  writeFileSync(wfPath, `schema_version: "1.0"\nworkflow:\n  id: h3-wf\n  name: H3\n  version: "1.0.0"\n  integration: opencode\nsteps:\n  - id: work\n    type: command\n    command: factory-product\n`, "utf-8");
+  const prevPath = process.env.PATH;
+  const prevSecret = process.env.H3_TEST_PASSWORD;
+  process.env.PATH = `${bin}:${prevPath}`;
+  process.env.H3_TEST_PASSWORD = secret;
+  try {
+    const engine = new WorkflowEngine(dir);
+    await engine.execute(engine.loadWorkflow(wfPath), {}, "h3run", STEP_REGISTRY);
+  } finally {
+    process.env.PATH = prevPath;
+    if (prevSecret === undefined) delete process.env.H3_TEST_PASSWORD;
+    else process.env.H3_TEST_PASSWORD = prevSecret;
+  }
+  const { memPaths } = await import("../src/workflow/trace.mjs");
+  const evPath = memPaths(runDir(dir, "h3run"), "work").eventsJsonl;
+  assert.ok(existsSync(evPath), "wiring: engine run writes the events leg");
+  const body = readFileSync(evPath, "utf-8");
+  assert.ok(!body.includes(secret), "secret must not land cleartext in the events leg");
+});
+
+test("299: mem file counts toward the ref cap (no silent budget breach)", async () => {
+  // RED: transcriptBytesUsed ignores .mem.jsonl, so a bursting step could
+  // push mem rows past the 20MB ref budget without tripping trimmed.
+  const { startMemSampler, memPaths, transcriptPaths } = await import("../src/workflow/trace.mjs");
+  const dir = tempDir("299-memcap-");
+  const runDirPath = runDir(dir, "mcap");
+  mkdirSync(runDirPath, { recursive: true });
+  // Seed the mem file with a large row, then record a transcript and check
+  // the cap logic sees it — via a second recordStepTranscript hitting ref-cap.
+  const { recordStepTranscript, initTrace, TRANSCRIPT_MAX_FILE_BYTES, TRANSCRIPT_MAX_REF_BYTES } =
+    await import("../src/workflow/trace.mjs");
+  initTrace(runDirPath, { state: { runId: "mcap", workflowId: "w", status: "running", projectRoot: dir } });
+  const stop = startMemSampler(runDirPath, "stepM", { intervalMs: 10, read: () => ({ containerMb: 1, agentRssMb: 2 }) });
+  await new Promise((r) => setTimeout(r, 25));
+  await stop();
+  // Grow the mem file near the ref cap to prove accounting includes it.
+  const big = "x".repeat(TRANSCRIPT_MAX_REF_BYTES + 1024);
+  const { appendFileSync } = await import("node:fs");
+  appendFileSync(memPaths(runDirPath, "stepM").memJsonl, big + "\n", "utf-8");
+  const res = await recordStepTranscript(runDirPath, "stepNext", { stdout: "hello\n" });
+  assert.equal(res.skipped, true, "ref cap must trip when mem rows fill the budget");
+  assert.equal(res.reason, "ref-cap");
+});
+
+test("299: agent step records a live timestamped event line per stdout line", async () => {
+  // RED: onLine only accumulates stdout; a killed pod leaves no timestamped
+  // mapping of agent-output-by-time for the burst window.
+  const { startEventTee, memPaths } = await import("../src/workflow/trace.mjs");
+  const dir = tempDir("299-evtee-");
+  const runDirPath = runDir(dir, "mev");
+  mkdirSync(runDirPath, { recursive: true });
+  const tee = startEventTee(runDirPath, "stepE");
+  tee("first line");
+  tee("second line");
+  await tee.close();
+  const { readFileSync: rf } = await import("node:fs");
+  const rows = rf(memPaths(runDirPath, "stepE").eventsJsonl, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].line, "first line");
+  assert.ok(!Number.isNaN(Date.parse(rows[0].t)));
+});
+
+test("299: mem sampler default reader writes real rows", async () => {
+  const { startMemSampler, memPaths } = await import("../src/workflow/trace.mjs");
+  const dir = tempDir("299-memdef-");
+  const runDirPath = runDir(dir, "m2");
+  mkdirSync(runDirPath, { recursive: true });
+  const stop = startMemSampler(runDirPath, "stepD", { intervalMs: 10 });
+  await new Promise((r) => setTimeout(r, 35));
+  await stop();
+  const rows = readFileSync(memPaths(runDirPath, "stepD").memJsonl, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(rows.length >= 1);
+  for (const row of rows) {
+    assert.ok(!Number.isNaN(Date.parse(row.t)));
+    assert.ok(row.agentRssMb === null || typeof row.agentRssMb === "number");
+  }
+});
+
+test("299: mem sampler writes timestamped container/agent rows", async () => {
+  const { startMemSampler, memPaths } = await import("../src/workflow/trace.mjs");
+  const dir = tempDir("299-mem-");
+  const runDirPath = runDir(dir, "m1");
+  mkdirSync(runDirPath, { recursive: true });
+  const stop = startMemSampler(runDirPath, "stepM", { intervalMs: 10, read: () => ({ containerMb: 100, agentRssMb: 42 }) });
+  await new Promise((r) => setTimeout(r, 45));
+  await stop();
+  const lines = readFileSync(memPaths(runDirPath, "stepM").memJsonl, "utf-8").trim().split("\n");
+  assert.ok(lines.length >= 2, "at least two samples");
+  for (const l of lines) {
+    const row = JSON.parse(l);
+    assert.ok(typeof row.t === "string" && row.containerMb === 100 && row.agentRssMb === 42);
+  }
+});
+
+test("299: recordStepTranscript indexes mem + events legs when present", async () => {
+  const { recordStepTranscript, startMemSampler, startEventTee, memPaths, transcriptPaths, tracePaths } =
+    await import("../src/workflow/trace.mjs");
+  const dir = tempDir("299-idx-");
+  const runDirPath = runDir(dir, "mid");
+  mkdirSync(runDirPath, { recursive: true });
+  const stop = startMemSampler(runDirPath, "stepI", { intervalMs: 10, read: () => ({ containerMb: 7, agentRssMb: 8 }) });
+  const tee = startEventTee(runDirPath, "stepI");
+  tee("hello");
+  await new Promise((r) => setTimeout(r, 25));
+  await stop();
+  await tee.close();
+  const res = await recordStepTranscript(runDirPath, "stepI", { stdout: "hello\n", sessionDump: async () => [] });
+  assert.equal(res.ok, true);
+  const doc = readJson(tracePaths(runDirPath).artifacts);
+  assert.ok(doc.artifacts.some((a) => a.path === "steps/stepI.mem.jsonl"), "mem leg indexed");
+  assert.ok(doc.artifacts.some((a) => a.path === "steps/stepI.events.jsonl"), "events leg indexed");
+});
 
 test("G1: recordStepTranscript writes redacted per-step files + git-ref artifacts", async () => {
   const { recordStepTranscript, transcriptPaths } = await import("../src/workflow/trace.mjs");

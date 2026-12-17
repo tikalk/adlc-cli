@@ -138,5 +138,5 @@ export function runTask({ profile, prompt, model, mode, requireApproval, session
     process.off("SIGINT", onInt);
   });
 
-  return { promise, kill };
+  return { promise, kill, pid: child.pid };
 }
