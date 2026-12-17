@@ -288,6 +288,14 @@ export function parkRun(projectRoot, runId, { handleFile, remote = "origin" } = 
   // The run ref is rebuilt from scratch at every save, so it never descends
   // from the previous one: force-update it on the remote.
   gitOrThrow(projectRoot, ["push", "--quiet", remote, `+${ref}:${ref}`], "park: push");
+  // 285: verify the ref exists on the remote before the caller posts the
+  // park marker. A lying remote (exit 0 but ref not written) or an
+  // immediate post-push deletion would otherwise leave a parked issue
+  // pointing at a missing run.
+  const lsRemote = gitOrThrow(projectRoot, ["ls-remote", "--quiet", remote, ref], "park: verify");
+  if (!lsRemote.toString("utf-8").includes(ref)) {
+    throw new Error(`park: push reported success but ref ${ref} is missing from ${remote}`);
+  }
   return ref;
 }
 

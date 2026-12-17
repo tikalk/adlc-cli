@@ -20,7 +20,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -458,4 +458,24 @@ test("P5: restoreRun rejects a remote that looks like an option (no git option i
   assert.throws(() => restoreRun(b, "p5-inject", { remote: `--upload-pack=touch ${marker}` }), /invalid remote/);
   assert.equal(existsSync(marker), false, "the injected command must never run");
   assert.throws(() => parkRun(a, "p5-inject", { handleFile: handleFile(), remote: "--receive-pack=x" }), /invalid remote/);
+});
+
+test("285: parkRun throws if the ref is missing from the remote after push", async () => {
+  const { a } = cloneSetup();
+  await run(a, GATE + FIN, "p5-missing", { verdict: "", issue_ref: "acme/repo#7" });
+
+  // Mock git with a wrapper that accepts push but returns empty for ls-remote
+  // (simulates a lying remote or immediate post-push deletion).
+  const fakeGitDir = tempDir("gate-park-git-mock-");
+  const fakeGit = join(fakeGitDir, "git");
+  writeFileSync(fakeGit, `#!/bin/sh\nif [ "$1" = "ls-remote" ]; then\n  # Ref missing despite push having exited 0\n  exit 0\nfi\nexec /usr/bin/git "$@"\n`, "utf-8");
+  chmodSync(fakeGit, 0o755);
+
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${fakeGitDir}:${prevPath}`;
+  try {
+    assert.throws(() => parkRun(a, "p5-missing", { handleFile: handleFile(), remote: "origin" }), /missing from origin/);
+  } finally {
+    process.env.PATH = prevPath;
+  }
 });
