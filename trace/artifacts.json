@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "artifacts": [
+    {
+      "path": "steps/preflight.stdout.log",
+      "media_type": "text/plain",
+      "storage_uri": "git-ref://steps/preflight.stdout.log",
+      "retention_class": "transcript",
+      "sensitivity": "redacted",
+      "producing_event": "step_completed",
+      "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0,
+      "created_at": "2026-12-17T07:12:51.249Z"
+    }
+  ]
+}
