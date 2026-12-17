@@ -2,9 +2,10 @@
 // Ported from upstream spec-kit step/shell/__init__.py @ adbd62a.
 
 import { exec } from "node:child_process";
+import { join } from "node:path";
 import { StepBase, StepContext, StepResult, StepStatus, typeName } from "../base.mjs";
 import { evaluateExpression } from "../expressions.mjs";
-import { prepareStepOutput, readStepOutput, runContextEnv } from "./agent.mjs";
+import { captureStepTranscript, prepareStepOutput, readStepOutput, runContextEnv } from "./agent.mjs";
 import { redactSecrets } from "../redact.mjs";
 import { stripSlackEnv } from "../../utils/slack-env.mjs";
 
@@ -74,6 +75,7 @@ export class ShellStep extends StepBase {
       if (proc.stdout != null) proc.stdout = redactSecrets(String(proc.stdout), env);
       if (proc.stderr != null) proc.stderr = redactSecrets(String(proc.stderr), env);
       if (proc.interrupted) {
+        await emitStepTranscript(context, config, { stdout: proc.stdout ?? "" });
         return new StepResult({
           status: StepStatus.FAILED,
           error: "Shell command interrupted (SIGINT).",
@@ -93,6 +95,7 @@ export class ShellStep extends StepBase {
         stderr: proc.stderr ?? (err ? redactSecrets(String(err.message), env) : ""),
       };
       if (err && err.killed) {
+        await emitStepTranscript(context, config, { stdout: output.stdout });
         return new StepResult({
           status: StepStatus.FAILED,
           error: `Shell command timed out after ${timeout} seconds.`,
@@ -100,6 +103,7 @@ export class ShellStep extends StepBase {
         });
       }
       if (err) {
+        await emitStepTranscript(context, config, { stdout: output.stdout });
         return new StepResult({
           status: StepStatus.FAILED,
           error: `Shell command exited with code ${output.exit_code}.${stderrTail(output.stderr, env)}`,
@@ -123,8 +127,10 @@ export class ShellStep extends StepBase {
       for (const [key, value] of Object.entries(readStepOutput(runEnv.ADLC_STEP_OUTPUT, reprId(config)))) {
         if (!(key in output)) output[key] = redactSecrets(value, env);
       }
+      await emitStepTranscript(context, config, { stdout: output.stdout });
       return new StepResult({ status: StepStatus.COMPLETED, output });
     } catch (err) {
+      await emitStepTranscript(context, config, { stdout: "" });
       return new StepResult({
         status: StepStatus.FAILED,
         error: `Shell command failed: ${redactSecrets(String(err.message))}`,
@@ -235,4 +241,21 @@ function execAsync(cmd, opts) {
     };
     process.on("SIGINT", onInt);
   });
+}
+
+// Post-step transcript capture (ADR-548, fail-soft): shell steps write
+// steps/<step>.stdout.log too. Never throws, never changes the result.
+async function emitStepTranscript(context, config, output) {
+  try {
+    const stepId = typeof config.id === "string" ? config.id : null;
+    const runId = typeof context.runId === "string" ? context.runId : null;
+    if (!stepId || !runId || !context.projectRoot) return;
+    await captureStepTranscript({
+      projectRoot: context.projectRoot,
+      runId,
+      stepId,
+      stdout: output?.stdout ?? "",
+      sessionId: null,
+    });
+  } catch {}
 }

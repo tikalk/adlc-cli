@@ -85,6 +85,8 @@ export function runTask({ profile, prompt, model, mode, requireApproval, session
     detached: !isWindows,
   });
 
+  let capturedSessionId = null;
+
   const promise = new Promise((resolve) => {
     let resolved = false;
 
@@ -94,6 +96,15 @@ export function runTask({ profile, prompt, model, mode, requireApproval, session
       // blocks subsequent lines — same pattern as the container's adapter.
       let lineQueue = Promise.resolve();
       rl.on("line", (line) => {
+        // Capture session ID from opencode JSONL output (first event only).
+        if (capturedSessionId === null && profile.outputFormat === "json") {
+          try {
+            const parsed = JSON.parse(line);
+            if (parsed.sessionID && typeof parsed.sessionID === "string") {
+              capturedSessionId = parsed.sessionID;
+            }
+          } catch {}
+        }
         lineQueue = lineQueue
           .then(() => onLine(line))
           .catch((cause) => err(combine(tint("[run]", "gray"), ' ', tint("line error:", "red"), ' ', cause)));
@@ -138,5 +149,5 @@ export function runTask({ profile, prompt, model, mode, requireApproval, session
     process.off("SIGINT", onInt);
   });
 
-  return { promise, kill, pid: child.pid };
+  return { promise, kill, pid: child.pid, getSessionId: () => capturedSessionId };
 }
