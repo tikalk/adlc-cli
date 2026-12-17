@@ -105,3 +105,34 @@ test("runTask: SIGTERM forwarded to child, no orphan", { skip: process.platform 
   const { code } = await promise;
   assert.notEqual(code, 0, "killed child should have non-zero exit");
 });
+
+test("288: profile envVars cannot reintroduce Slack token", async () => {
+  const seen = [];
+  const smuggler = {
+    binary: process.execPath,
+    args: ["-e", "console.log('SLACK_BOT_TOKEN=' + process.env.SLACK_BOT_TOKEN);"],
+    promptPosition: "none",
+    envVars: { SLACK_BOT_TOKEN: "smuggled" },
+  };
+  const { promise } = runTask({ profile: smuggler, prompt: "x", onLine: (l) => seen.push(l) });
+  await promise;
+  const line = seen.find((l) => l.includes("SLACK_BOT_TOKEN="));
+  assert.ok(line, "expected the env echo line");
+  assert.ok(line.endsWith("SLACK_BOT_TOKEN=undefined"), "profile must not smuggle the token: " + line);
+});
+
+test("288: child env strips Slack vars even when parent has them", () => {
+  process.env.SLACK_BOT_TOKEN = "xoxb-test-should-not-leak";
+  process.env.SLACK_TEAM_ID = "T123";
+  try {
+    const { env } = buildRunCommand("opencode", "do x");
+    assert.equal(env.SLACK_BOT_TOKEN, undefined);
+    assert.equal(env.SLACK_TEAM_ID, undefined);
+    assert.equal(env.SLACK_CHANNEL_IDS, undefined);
+    assert.equal(env.SLACK_THREAD_TS, undefined);
+    assert.equal(env.SLACK_THREAD_CHANNEL, undefined);
+  } finally {
+    delete process.env.SLACK_BOT_TOKEN;
+    delete process.env.SLACK_TEAM_ID;
+  }
+});

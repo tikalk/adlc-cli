@@ -6,6 +6,7 @@
 import { createInterface } from "node:readline";
 import { spawnCompat, isWindows } from "./utils/spawn.mjs";
 import { getRunProfile } from "./registry.mjs";
+import { stripSlackEnv } from "./utils/slack-env.mjs";
 import { err, tint, combine } from "./ui/index.mjs";
 
 export function buildRunCommand(agentKey, prompt, opts = {}) {
@@ -53,6 +54,9 @@ function buildCommandFromProfile(profile, prompt, { model, mode, requireApproval
 
   const env = { ...process.env };
   if (profile.envVars) Object.assign(env, profile.envVars);
+  // Strip AFTER the profile merge so neither the parent env nor a profile
+  // can smuggle a token in.
+  stripSlackEnv(env);
 
   return { cmd: profile.binary, args, env };
 }

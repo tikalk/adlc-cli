@@ -132,3 +132,19 @@ steps:
     cleanup();
   }
 });
+
+test("288: shell step env strips Slack vars from the parent", async () => {
+  const { dir, cleanup } = project();
+  process.env.SLACK_BOT_TOKEN = "xoxb-test-shell-leak";
+  try {
+    const result = await new ShellStep().execute(
+      { id: "leak", run: `node -e "process.stdout.write(String(process.env.SLACK_BOT_TOKEN))"` },
+      contextFor(dir),
+    );
+    assert.equal(result.status, StepStatus.COMPLETED, result.error ?? "");
+    assert.equal(result.output.stdout, "undefined");
+  } finally {
+    delete process.env.SLACK_BOT_TOKEN;
+    cleanup();
+  }
+});
