@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **Agents, skills and workflow steps run inside the project's devcontainer** (adlc-workspace#367) — for a project that declares a devcontainer, once `workspace setup` has started it, and in later commands. **Breaking for such projects:** the devcontainer must provide `bash`, `npx` and the agent CLI with its config; setup stops and lists what is missing. `workflow run` and `workflow resume` fail when the devcontainer is not running. Workflow steps must not call `devcontainer exec` themselves any more. adlc-cli's own git stays on the host. Commands still get every variable they got before, tokens included; these are now passed as `--remote-env` arguments, visible in process listings while a command runs (to be revisited). `ADLC_DEVCONTAINER=off` keeps everything on the host. Windows hosts are unchanged.
+
 ## [2.16.0] - 2026-11-24
 
 ### Added

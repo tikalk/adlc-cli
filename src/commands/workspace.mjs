@@ -719,7 +719,15 @@ export async function cmdWorkspaceSetup(args, flags) {
         failure(trigger.error || "devcontainer up failed");
         return trigger.code || 1;
       }
-      if (!dryRun) changed = true;
+      if (!dryRun) {
+        changed = true;
+        const entered = await enterDevcontainer(projectRoot, agent);
+        if (entered.error) {
+          failure(entered.error);
+          return 1;
+        }
+        if (entered.active) item("next commands run in the devcontainer", { glyph: sym.arrow, color: "gray" });
+      }
     } else {
       item("no devcontainer declaration (skipping)", { glyph: sym.exists, color: "gray" });
     }
@@ -795,6 +803,30 @@ export async function cmdWorkspaceSetup(args, flags) {
     out(tint(`Next: adlc-cli agent run "<your goal>" -a ${agent}`, "gray"));
   }
   return 0;
+}
+
+// From here on, setup's child processes run in the devcontainer. It must
+// provide what the next steps start: fail now, naming everything missing.
+async function enterDevcontainer(projectRoot, agent) {
+  const { activateDevcontainer, devcontainerWanted, missingInDevcontainer } = await import("../utils/devcontainer-exec.mjs");
+  if (!devcontainerWanted(projectRoot)) return { active: false };
+  if (process.platform === "win32") {
+    warn("commands run on the host: running them in the devcontainer is not supported on Windows hosts");
+    return { active: false };
+  }
+  const result = activateDevcontainer({ projectRoot });
+  if (!result.ok) return { error: result.error };
+  const { RUN_PROFILES } = await import("../registry.mjs");
+  const binary = RUN_PROFILES[agent]?.binary;
+  const missing = missingInDevcontainer(["bash", "npx", ...(binary ? [binary] : [])]);
+  if (missing.length > 0) {
+    return {
+      error:
+        `the devcontainer does not provide: ${missing.join(", ")}. Skills and agents run inside it; ` +
+        "add them to its image or features, or set ADLC_DEVCONTAINER=off to run on the host",
+    };
+  }
+  return { active: true };
 }
 
 async function loadWorkspaceFile(source, projectRoot) {
