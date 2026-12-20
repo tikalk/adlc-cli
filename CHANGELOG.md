@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.17.0] - 2026-12-20
+
+### Added
+
+- **`workspace sync-mr <group/project!iid | owner/repo#n> <head-sha>`: a review pod reviews from the workspace checkout** (#128, adlc-workspace#297) — puts a workspace code repo on a merge request's or pull request's exact head, detached, fetched by SHA (GitLab and GitHub alike). The code repos are the `workspace.git` entries of `.adlc/workspace.yml`, minus entries under `.adlc/`; `.gitmodules` is not read, so a workspace without submodules works too. A listed repo that is a submodule is populated with `git submodule update`; any other must already be cloned. The parent's recorded pointer is never staged. An MR of the workspace's own repo gets an isolated worktree, `.adlc/worktrees/factory-review-<sha7>`, so the root stays on the base branch's policy files. `workspace setup` runs it at startup in a review pod (a `/factory-review --pr … --head …` instruction); a malformed review pod fails setup loudly. Exit codes: 0 synced, 1 git failed or the repo is not cloned, 2 usage or an unreadable workspace file, 3 not a code repo of this workspace.
+- **`trigger render --backend argo-events`** (#124, adlc-workspace#147, ADR-511) — reads `factory.triggers` from `.adlc/workspace.yml` and prints the `workspaces.<name>.collectors` Helm values, passing an `open` block through when set. Fail-closed on an unknown kind, workflow or name, a bad `rateLimit` unit, non-positive integers, missing allowlists or a long workspace name.
+- **Per-step transcripts** (#123, M25 G1, adlc-workspace#175) — each step's stdout and agent session dump are recorded next to the run, redacted at capture, capped at 5 MB a file and 20 MB a run ref (over the cap: trimmed, with a `trimmed` retention class). Recording never fails a step.
+- **Per-step memory sampler and live event tee** (#126, adlc-workspace#299 step 1) — every 5 s a cgroup-v2 + agent-process RSS row goes to `steps/<id>.mem.jsonl`, and each agent output line, timestamped and redacted, to `steps/<id>.events.jsonl`. Both are mirrored to stderr, so the pod log keeps the window before an OOM kill, and both count toward the run ref cap.
+
+### Fixed
+
+- **Slack variables no longer reach the coding agent** (#131, adlc-workspace#288) — agent spawns and shell steps drop the Slack token variables through one shared helper; a profile's `envVars` cannot add them back. The runtime half (agentic-container) is a separate follow-up.
+- **A skill name cannot write outside the project** (#129) — `skills add` and `skills update` reject a skill whose `name:` is not a plain file name (separators, `..`, absolute, UNC, drive or NUL), and the final command path must stay inside the agent's commands directory. The skill is skipped with a warning and the command exits non-zero; other skills still install.
+- **Masking an auth header keeps a one-line JSON file valid** (#125, adlc-workspace#284) — the redactor no longer eats the closing quote of a JSON string, so a parked run's `state.json` parses after redaction and the run can resume. Runs already broken this way are not repaired.
+- **Transcript redaction stays fast on large sessions** (#123) — an oversized session is trimmed before it is redacted, and the URL-credentials pattern is bounded, so redaction no longer hangs.
+
 ## [2.16.0] - 2026-11-24
 
 ### Added
