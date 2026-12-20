@@ -69,7 +69,9 @@ function fixture({ populate = false, submodule = true, listed = true, path = "ch
   }
   mkdirSync(join(wsSeed, ".adlc"));
   writeFileSync(join(wsSeed, ".adlc", "workspace.yml"),
-    wsYml(listed ? [{ repo: `file://${join(grp, "child.git")}`, path }] : []));
+    // A plain local path, not file://: setup's URL check accepts C:\\… on
+    // Windows but rejects a file:// URL with backslashes.
+    wsYml(listed ? [{ repo: join(grp, "child.git"), path }] : []));
   git(wsSeed, "add", "."); git(wsSeed, "commit", "-qm", "ws");
   git(base, "clone", "-q", "--bare", wsSeed, join(grp, "ws.git"));
   git(wsSeed, "checkout", "-q", "-b", "wsmr");
