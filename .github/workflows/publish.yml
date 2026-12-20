@@ -56,10 +56,12 @@ jobs:
             exit 1
           fi
 
+      # Trusted Publishing (OIDC): npm signs in with this workflow's identity, so
+      # no NPM_TOKEN is used. The `adlc-cli` package on npmjs.com must list
+      # tikalk/adlc-cli and publish.yml as its trusted publisher. A 2FA-bypass
+      # token is refused by npm (EOTP, v2.17.0 Publish run).
       - name: Publish to npm
         run: npm publish --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Create GitHub Release
         run: gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"
