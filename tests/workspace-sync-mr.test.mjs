@@ -1,5 +1,6 @@
 // `adlc-cli workspace sync-mr` (adlc-workspace#297, DW onboarding ADR D7):
-// maps an MR's project to a submodule through .gitmodules, populates it when
+// maps an MR's project to a code repo through the `workspace.git` list of
+// .adlc/workspace.yml (never .gitmodules), populates it when
 // startup did not, and checks out the MR's exact head detached — without
 // staging or committing anything in the parent. Real git repos, local file
 // remotes; the child's MR head is made by hand on `refs/merge-requests/<iid>/head`
@@ -27,9 +28,22 @@ const git = (cwd, ...a) => {
   return r.stdout.trim();
 };
 
+// The workspace file the fixture commits: `entries` become `workspace.git`.
+const wsYml = (entries) => `schema_version: "1.0"
+name: "T"
+version: "1.0.0"
+agent: opencode
+workspace:
+  link: false
+${entries.length ? "  git:\n" + entries.map((e) => `    - repo: ${e.repo}\n      path: ${e.path}\n`).join("") : ""}`;
+
 // grp/child.git (main + an MR head at refs/merge-requests/7/head), grp/ws.git
-// whose .gitmodules lists ../child.git, and a working clone of ws.
-function fixture({ populate = false } = {}) {
+// whose .adlc/workspace.yml lists child.git, and a working clone of ws.
+//   submodule: child is also a submodule (adlc-workspace); false = a plain
+//              clone, no .gitmodules (dw-workspace)
+//   listed:    workspace.git lists child; false = only .gitmodules does
+//   path:      the workspace.git path of the child entry
+function fixture({ populate = false, submodule = true, listed = true, path = "child" } = {}) {
   const base = mkdtempSync(join(tmpdir(), "sync-mr-"));
   const grp = join(base, "grp");
   mkdirSync(grp);
@@ -49,8 +63,13 @@ function fixture({ populate = false } = {}) {
   const wsSeed = join(base, "wsseed");
   mkdirSync(wsSeed);
   git(wsSeed, "init", "-q", "-b", "main");
-  git(wsSeed, "submodule", "add", "-q", "../grp/child.git", "child");
-  writeFileSync(join(wsSeed, ".gitmodules"), '[submodule "child"]\n\tpath = child\n\turl = ../child.git\n');
+  if (submodule) {
+    git(wsSeed, "submodule", "add", "-q", "../grp/child.git", "child");
+    writeFileSync(join(wsSeed, ".gitmodules"), '[submodule "child"]\n\tpath = child\n\turl = ../child.git\n');
+  }
+  mkdirSync(join(wsSeed, ".adlc"));
+  writeFileSync(join(wsSeed, ".adlc", "workspace.yml"),
+    wsYml(listed ? [{ repo: `file://${join(grp, "child.git")}`, path }] : []));
   git(wsSeed, "add", "."); git(wsSeed, "commit", "-qm", "ws");
   git(base, "clone", "-q", "--bare", wsSeed, join(grp, "ws.git"));
   git(wsSeed, "checkout", "-q", "-b", "wsmr");
@@ -60,9 +79,15 @@ function fixture({ populate = false } = {}) {
   git(wsSeed, "push", "-q", join(grp, "ws.git"), "wsmr:refs/merge-requests/3/head");
   const ws = join(base, "ws");
   git(base, "clone", "-q", join(grp, "ws.git"), ws);
-  if (populate) git(ws, "submodule", "update", "--init", "--", "child");
+  if (populate) {
+    if (submodule) git(ws, "submodule", "update", "--init", "--", "child");
+    else git(base, "clone", "-q", join(grp, "child.git"), join(ws, "child"));
+  }
   return { ws, mainSha, mrSha, wsMrSha };
 }
+
+// The child's HEAD, or null when setup did not clone it (a failed setup).
+const childHead = (ws) => existsSync(join(ws, "child", ".git")) ? git(join(ws, "child"), "rev-parse", "HEAD") : null;
 
 const syncMr = (ws, ...args) =>
   spawnSync(process.execPath, [BIN, "workspace", "sync-mr", ...args], { cwd: ws, env: ENV, encoding: "utf-8" });
@@ -99,11 +124,11 @@ test("a child that startup already populated at the recorded pointer is moved to
   assert.equal(git(ws, "diff", "--cached", "--name-only"), "");
 });
 
-test("a project .gitmodules does not list exits 3 and touches nothing", () => {
+test("a project workspace.yml does not list exits 3 and touches nothing", () => {
   const { ws, mrSha } = fixture();
   const r = syncMr(ws, "grp/other!7", mrSha);
   assert.equal(r.status, 3);
-  assert.match(r.stdout + r.stderr, /not a submodule of this workspace: grp\/other!7/);
+  assert.match(r.stdout + r.stderr, /not a code repo of this workspace.*: grp\/other!7/s);
   assert.equal(existsSync(join(ws, "child", ".git")), false, "no clone for an unlisted project");
 });
 
@@ -132,19 +157,10 @@ test("a GitHub PR ref (owner/repo#n) syncs the child the same way", () => {
 });
 
 // ── startup: `workspace setup` syncs the review pod's MR ─────────────────────
-const WS_YML = `schema_version: "1.0"
-name: "T"
-version: "1.0.0"
-agent: opencode
-workspace:
-  link: false
-`;
-const setup = (ws, extra) => {
-  mkdirSync(join(ws, ".adlc"), { recursive: true });
-  writeFileSync(join(ws, ".adlc", "workspace.yml"), WS_YML);
-  return spawnSync(process.execPath, [BIN, "workspace", "setup", "-a", "opencode"], {
+// The fixture's own .adlc/workspace.yml drives setup (it clones workspace.git).
+const setup = (ws, extra) =>
+  spawnSync(process.execPath, [BIN, "workspace", "setup", "-a", "opencode"], {
     cwd: ws, env: { ...ENV, ...extra }, encoding: "utf-8" });
-};
 const podEnv = (mrRef, sha) => ({
   WORKFLOW_INPUTS: JSON.stringify({ issue_ref: mrRef, run_id: "r", dispatch: "supervised" }),
   TASK_INSTRUCTION: `/factory-review --pr ${mrRef} --head ${sha}`,
@@ -158,12 +174,12 @@ test("setup in a review pod puts the child on the MR head", () => {
   assert.equal(git(ws, "diff", "--cached", "--name-only"), "", "the pin is never staged");
 });
 
-test("setup leaves a project that is neither a submodule nor the workspace alone", () => {
+test("setup leaves a project that is neither a code repo nor the workspace alone", () => {
   const { ws, mrSha } = fixture();
   const r = setup(ws, podEnv("grp/other!3", mrSha));
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /nothing to sync/);
-  assert.equal(existsSync(join(ws, "child", ".git")), false);
+  assert.notEqual(childHead(ws), mrSha, "the child is not moved to the MR head");
   assert.equal(existsSync(join(ws, ".adlc", "worktrees")), false);
 });
 
@@ -177,7 +193,6 @@ test("setup puts the workspace's own MR head in an isolated worktree, root untou
   assert.equal(git(ws, "rev-parse", "HEAD"), baseHead, "the root stays on the base branch");
   assert.equal(existsSync(join(ws, "REVIEW.md")), false, "the MR's policy files never reach the root");
   assert.equal(existsSync(join(wt, "REVIEW.md")), true);
-  assert.equal(existsSync(join(ws, "child", ".git")), false);
 });
 
 test("setup fails loudly when the own-MR worktree already exists, and leaves it alone", () => {
@@ -202,7 +217,7 @@ test("setup ignores a mission pod's issue ref and a plain shell", () => {
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.doesNotMatch(r.stdout, /review MR/);
   }
-  assert.equal(existsSync(join(ws, "child", ".git")), false);
+  assert.notEqual(childHead(ws), mrSha, "the child is not moved to the MR head");
 });
 
 test("setup fails when the child cannot be synced", () => {
@@ -264,32 +279,81 @@ test("a project that matches nothing writes no submodule config", () => {
   assert.equal(cfg.status, 1, "git submodule init must not have run for an unmatched project");
 });
 
-// A workspace whose .gitmodules is hostile: the entries are data, never run.
-function hostile(gitmodules) {
+// A workspace whose workspace.yml is hostile: the entries are data, never run.
+function hostile(entries) {
   const dir = mkdtempSync(join(tmpdir(), "sync-mr-hostile-"));
   git(dir, "init", "-q", "-b", "main");
-  writeFileSync(join(dir, ".gitmodules"), gitmodules);
+  mkdirSync(join(dir, ".adlc"));
+  writeFileSync(join(dir, ".adlc", "workspace.yml"), wsYml(entries));
   git(dir, "add", "."); git(dir, "commit", "-qm", "x");
   git(dir, "remote", "add", "origin", "https://h/grp/ws.git");
   return dir;
 }
 
-test("a .gitmodules path that escapes the workspace exits 2", () => {
-  const dir = hostile('[submodule "x"]\n\tpath = ../escape\n\turl = https://h/grp/child.git\n');
+test("a workspace.yml path that escapes the workspace exits 2", () => {
+  const dir = hostile([{ repo: "https://h/grp/child.git", path: "../escape" }]);
   const r = syncMr(dir, "grp/child!7", "a".repeat(40));
   assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.match(r.stdout + r.stderr, /escapes the workspace/);
 });
 
-test("an ext:: or file: submodule URL never matches a project and runs nothing", () => {
+test("an ext:: or file: repo URL never matches a project and runs nothing", () => {
   const marker = join(tmpdir(), `sync-mr-pwned-${process.pid}`);
-  const dir = hostile(
-    `[submodule "a"]\n\tpath = a\n\turl = ext::sh -c touch ${marker}\n` +
-    '[submodule "b"]\n\tpath = b\n\turl = file:///etc/passwd\n',
-  );
+  const dir = hostile([
+    { repo: `"ext::sh -c touch ${marker}"`, path: "a" },
+    { repo: "file:///etc/passwd", path: "b" },
+  ]);
   const r = syncMr(dir, "grp/child!7", "a".repeat(40));
   assert.equal(r.status, 3, r.stdout + r.stderr);
   assert.equal(existsSync(marker), false, "the ext:: command must not run");
+});
+
+// ── the allowlist is workspace.yml (ADR-layered-review-policy rule 1) ────────
+test("a code repo that is not a submodule (dw-workspace) is put on the MR head by setup", () => {
+  const { ws, mrSha } = fixture({ submodule: false });
+  assert.equal(existsSync(join(ws, ".gitmodules")), false);
+  const r = setup(ws, podEnv("grp/child!7", mrSha));
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mrSha);
+});
+
+test("sync-mr moves an already cloned non-submodule code repo", () => {
+  const { ws, mainSha, mrSha } = fixture({ submodule: false, populate: true });
+  assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mainSha);
+  const r = syncMr(ws, "grp/child!7", mrSha);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(git(join(ws, "child"), "rev-parse", "HEAD"), mrSha);
+});
+
+test("a listed code repo that is neither cloned nor a submodule exits 1 and names setup", () => {
+  const { ws, mrSha } = fixture({ submodule: false });
+  const r = syncMr(ws, "grp/child!7", mrSha);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stdout + r.stderr, /not cloned: run adlc-cli workspace setup first/);
+  assert.equal(existsSync(join(ws, "child")), false, "sync-mr never clones by itself");
+});
+
+test(".gitmodules is not read: a submodule workspace.yml does not list exits 3", () => {
+  const { ws, mrSha } = fixture({ listed: false });
+  const r = syncMr(ws, "grp/child!7", mrSha);
+  assert.equal(r.status, 3, r.stdout + r.stderr);
+  assert.equal(existsSync(join(ws, "child", ".git")), false);
+  const cfg = spawnSync("git", ["config", "--get", "submodule.child.url"], { cwd: ws, env: ENV, encoding: "utf-8" });
+  assert.equal(cfg.status, 1, "no submodule init for an unlisted project");
+});
+
+test("an entry under .adlc/ (the pinned skills copy) is not a code repo", () => {
+  const { ws, mrSha } = fixture({ submodule: false, path: ".adlc/vendor/child" });
+  const r = syncMr(ws, "grp/child!7", mrSha);
+  assert.equal(r.status, 3, r.stdout + r.stderr);
+});
+
+test("an unreadable workspace.yml exits 2", () => {
+  const { ws, mrSha } = fixture();
+  writeFileSync(join(ws, ".adlc", "workspace.yml"), "{ not json");
+  const r = syncMr(ws, "grp/child!7", mrSha);
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.match(r.stdout + r.stderr, /cannot read/);
 });
 
 test("a worktree directory deleted by hand does not block the retry", () => {
@@ -321,14 +385,14 @@ test("run from inside a review worktree, sync-mr resolves to the workspace, not 
 });
 
 test("a review pod with a malformed --head fails setup loudly instead of skipping", () => {
-  const { ws } = fixture();
+  const { ws, mrSha } = fixture();
   const r = setup(ws, {
     WORKFLOW_INPUTS: JSON.stringify({ issue_ref: "grp/child!7" }),
     TASK_INSTRUCTION: "/factory-review --pr grp/child!7 --head abc123",
   });
   assert.notEqual(r.status, 0);
   assert.match(r.stdout + r.stderr, /valid 40-hex --head/);
-  assert.equal(existsSync(join(ws, "child", ".git")), false);
+  assert.notEqual(childHead(ws), mrSha, "the child is not moved to the MR head");
 });
 
 test("a review pod whose --pr differs from issue_ref fails setup loudly", () => {

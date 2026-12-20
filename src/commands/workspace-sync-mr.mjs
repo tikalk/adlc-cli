@@ -1,26 +1,34 @@
-// `adlc-cli workspace sync-mr <group/project!iid|#n> <head-sha>` — put the child
-// repo of a workspace's submodule on a review request's exact head (a GitLab MR
-// `!iid` or a GitHub PR `#n`), so the
-// review runs on the parent workspace's checkout (adlc-workspace#297, DW
-// onboarding ADR D7). Everything it needs is in the review pod's own arguments
-// (`/factory-review --pr <mr_ref> --head <head_sha>`): the project path, the MR
-// number and the commit. No tracker call, and no provider-specific ref: the
-// head is fetched by its SHA, which GitLab and GitHub both serve.
+// `adlc-cli workspace sync-mr <group/project!iid|#n> <head-sha>` — put a code
+// repo of a workspace on a review request's exact head (a GitLab MR `!iid` or a
+// GitHub PR `#n`), so the review runs on the parent workspace's checkout
+// (adlc-workspace#297, DW onboarding ADR D7). Everything it needs is in the
+// review pod's own arguments (`/factory-review --pr <mr_ref> --head
+// <head_sha>`): the project path, the MR number and the commit. No tracker
+// call, and no provider-specific ref: the head is fetched by its SHA, which
+// GitLab and GitHub both serve.
 //
-//   1. Map the MR's project to a submodule through the workspace's
-//      .gitmodules. `.gitmodules` is the only allowlist: a project it does not
-//      list exits 3 and nothing else happens.
-//   2. Populate the submodule when startup did not (`workspace setup` already
-//      does for entries under `workspace.git`).
-//   3. Fetch the head SHA inside it and check it out detached. The parent's recorded pointer is never staged or committed.
+//   1. Map the MR's project to a code repo through the `workspace.git` list of
+//      the workspace's `.adlc/workspace.yml`. That list is the only allowlist
+//      (ADR-layered-review-policy-for-workspace-child-repo-prs rule 1):
+//      entries under `.adlc/` (a pinned skills copy) are not code repos, and
+//      `.gitmodules` is not read, so a workspace without submodules
+//      (dw-workspace) works the same. A project it does not list exits 3 and
+//      nothing else happens.
+//   2. Populate the repo when startup did not: a listed repo that is also a
+//      submodule is checked out with `git submodule update`; any other repo
+//      must already be cloned (`workspace setup` clones `workspace.git`).
+//   3. Fetch the head SHA inside it and check it out detached. The parent's
+//      recorded pointer is never staged or committed.
 //   An MR of the workspace's own repo gets an isolated worktree instead.
 //
-// Exit codes: 0 synced (prints `path=` and `head=`), 1 git failed, 2 usage,
-// 3 the project is not a submodule of this workspace.
+// Exit codes: 0 synced (prints `path=` and `head=`), 1 git failed or the repo
+// is not cloned, 2 usage or an unreadable workspace file, 3 the project is not
+// a code repo of this workspace.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, appendFileSync, mkdirSync } from "node:fs";
 import { join, relative, isAbsolute, dirname, resolve } from "node:path";
 import { out, error, failure, success } from "../ui/index.mjs";
+import { parseYaml } from "../utils/yaml.mjs";
 
 // `<group>/<project>!<iid>` (GitLab MR) or `<owner>/<repo>#<n>` (GitHub PR).
 const MR_REF = /^((?:[A-Za-z0-9_][A-Za-z0-9._-]*\/)+[A-Za-z0-9_][A-Za-z0-9._-]*)[!#]([0-9]+)$/;
@@ -83,47 +91,76 @@ export function resolveSubmoduleUrl(origin, url) {
   return base.endsWith(":") ? `${base}${rest}` : `${base}/${rest}`;
 }
 
-// [{ name, path, url }] for every submodule in .gitmodules, with `url`
-// resolved against the workspace's origin. Read-only: it writes no config, so a
-// project that matches nothing leaves the workspace untouched.
-export function listSubmodules(root) {
-  const r = git(root, ["config", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"]);
-  if (!r.ok) return [];
-  const origin = git(root, ["remote", "get-url", "origin"]).stdout;
-  const subs = [];
-  for (const line of r.stdout.split("\n")) {
-    const m = /^submodule\.(.+)\.path (.+)$/.exec(line);
-    if (!m) continue;
-    const [, name, path] = m;
-    const raw = git(root, ["config", "-f", ".gitmodules", "--get", `submodule.${name}.url`]).stdout;
-    subs.push({ name, path, url: resolveSubmoduleUrl(origin, raw) });
+const WORKSPACE_FILE = join(".adlc", "workspace.yml");
+
+// The workspace file's `workspace.git` entries: `wsfile` when the caller has
+// already parsed it (`workspace setup`), else root's .adlc/workspace.yml.
+// Throws on a file that cannot be parsed; a workspace without one has none.
+function workspaceGitEntries(root, wsfile) {
+  if (wsfile === undefined) {
+    const file = join(root, WORKSPACE_FILE);
+    if (!existsSync(file)) return [];
+    const text = readFileSync(file, "utf-8");
+    wsfile = text.trim().startsWith("{") ? JSON.parse(text) : parseYaml(text);
   }
-  return subs;
+  const git = wsfile && wsfile.workspace && wsfile.workspace.git;
+  return Array.isArray(git) ? git : [];
 }
 
-export function syncMr(root, mrRef, headSha) {
+// [{ path, url }] for every code repo of the workspace: its `workspace.git`
+// entries, minus those under `.adlc/`. `url` is resolved against the
+// workspace's origin when relative. Read-only.
+export function listCodeRepos(root, wsfile) {
+  const origin = git(root, ["remote", "get-url", "origin"]).stdout;
+  const repos = [];
+  for (const e of workspaceGitEntries(root, wsfile)) {
+    if (!e || typeof e.repo !== "string" || typeof e.path !== "string") continue;
+    const path = e.path.replace(/\\/g, "/").replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+    if (path === ".adlc" || path.startsWith(".adlc/")) continue;
+    repos.push({ path, url: resolveSubmoduleUrl(origin, e.repo) });
+  }
+  return repos;
+}
+
+// True when `path` is a submodule path in root's .gitmodules. Only decides HOW
+// a listed repo is populated, never WHETHER it is a code repo.
+function isSubmodulePath(root, path) {
+  if (!existsSync(join(root, ".gitmodules"))) return false;
+  const r = git(root, ["config", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"]);
+  return r.ok && r.stdout.split("\n").some((l) => l.replace(/^\S+ /, "") === path);
+}
+
+export function syncMr(root, mrRef, headSha, wsfile) {
   const ref = MR_REF.exec(mrRef || "");
   if (!ref || !SHA.test(headSha || "")) {
     return { code: 2, message: "usage: adlc-cli workspace sync-mr <group/project!iid | owner/repo#n> <40-char head sha>" };
   }
   const [, project] = ref;
-  const sub = listSubmodules(root).find((s) => s.url && urlMatchesProject(s.url, project));
-  if (!sub) return { code: 3, message: `not a submodule of this workspace: ${mrRef}` };
-  if (!within(root, join(root, sub.path))) {
-    return { code: 2, message: `submodule path escapes the workspace: ${sub.path}` };
+  let repos;
+  try {
+    repos = listCodeRepos(root, wsfile);
+  } catch (err) {
+    return { code: 2, message: `cannot read ${WORKSPACE_FILE}: ${err.message}` };
+  }
+  const repo = repos.find((r) => r.url && urlMatchesProject(r.url, project));
+  if (!repo) return { code: 3, message: `not a code repo of this workspace (${WORKSPACE_FILE} workspace.git): ${mrRef}` };
+  if (!within(root, join(root, repo.path))) {
+    return { code: 2, message: `code repo path escapes the workspace: ${repo.path}` };
   }
 
-  const dir = join(root, sub.path);
-  git(root, ["submodule", "init", "--", sub.path]);
+  const dir = join(root, repo.path);
   if (!existsSync(join(dir, ".git"))) {
-    const up = git(root, ["submodule", "update", "--init", "--", sub.path]);
-    if (!up.ok) return { code: 1, message: `git submodule update failed for ${sub.path}: ${up.stderr}` };
+    if (!isSubmodulePath(root, repo.path)) {
+      return { code: 1, message: `${repo.path} is not cloned: run adlc-cli workspace setup first` };
+    }
+    const up = git(root, ["submodule", "update", "--init", "--", repo.path]);
+    if (!up.ok) return { code: 1, message: `git submodule update failed for ${repo.path}: ${up.stderr}` };
   }
   const fetch = git(dir, ["fetch", "origin", headSha]);
-  if (!fetch.ok) return { code: 1, message: `cannot fetch ${headSha} in ${sub.path}: ${fetch.stderr}` };
+  if (!fetch.ok) return { code: 1, message: `cannot fetch ${headSha} in ${repo.path}: ${fetch.stderr}` };
   const co = git(dir, ["checkout", "--detach", headSha]);
-  if (!co.ok) return { code: 1, message: `cannot check out ${headSha} in ${sub.path}: ${co.stderr}` };
-  return { code: 0, path: sub.path, head: headSha };
+  if (!co.ok) return { code: 1, message: `cannot check out ${headSha} in ${repo.path}: ${co.stderr}` };
+  return { code: 0, path: repo.path, head: headSha };
 }
 
 // Keep review worktrees out of `git status` without touching a tracked file:
@@ -155,7 +192,7 @@ export function checkoutOwnMr(root, mrRef, headSha) {
   const [, project] = ref;
   const origin = git(root, ["remote", "get-url", "origin"]);
   if (!origin.ok || !urlMatchesProject(origin.stdout, project)) {
-    return { code: 3, message: `not a submodule of this workspace: ${mrRef}` };
+    return { code: 3, message: `not a code repo of this workspace: ${mrRef}` };
   }
   const rel = join(".adlc", "worktrees", `factory-review-${headSha.slice(0, 7)}`);
   // A worktree directory deleted by hand leaves a registration that blocks the
@@ -177,10 +214,11 @@ export function checkoutOwnMr(root, mrRef, headSha) {
   return { code: 0, path: rel, head: headSha };
 }
 
-// Submodule first, then the workspace's own repo; 3 when it is neither.
-export function syncReviewMr(root, mrRef, headSha) {
-  const sub = syncMr(root, mrRef, headSha);
-  return sub.code === 3 ? checkoutOwnMr(root, mrRef, headSha) : sub;
+// A code repo first, then the workspace's own repo; 3 when it is neither.
+// `wsfile`: the parsed workspace file, when the caller has one.
+export function syncReviewMr(root, mrRef, headSha, wsfile) {
+  const repo = syncMr(root, mrRef, headSha, wsfile);
+  return repo.code === 3 ? checkoutOwnMr(root, mrRef, headSha) : repo;
 }
 
 // The review pod's own arguments (adlc-argo-wf review WorkflowTemplate):

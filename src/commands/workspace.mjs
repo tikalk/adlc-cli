@@ -683,8 +683,9 @@ export async function cmdWorkspaceSetup(args, flags) {
 
   // 5.4 review MR (adlc-workspace#297, DW onboarding ADR D7): a review pod's
   // arguments name a merge request. When its project is one of this
-  // workspace's submodules, put that child on the MR's exact head now, so the
-  // review needs no agent step to do it. An MR of the workspace's own repo gets
+  // workspace's code repos (a `workspace.git` entry not under `.adlc/`; the
+  // `.gitmodules` file is not read), put that repo on the MR's exact head now,
+  // so the review needs no agent step to do it. An MR of the workspace's own repo gets
   // an isolated worktree with its head; any other project is left alone.
   const reviewMr = reviewMrFromEnv();
   if (reviewMr?.error) {
@@ -695,12 +696,12 @@ export async function cmdWorkspaceSetup(args, flags) {
     sectionHeader(`review MR ${reviewMr.mrRef}`);
     item(`$ adlc-cli workspace sync-mr ${reviewMr.mrRef} ${reviewMr.head.slice(0, 8)}`, { glyph: sym.arrow, color: "gray" });
     if (!dryRun) {
-      const sync = syncReviewMr(projectRoot, reviewMr.mrRef, reviewMr.head);
+      const sync = syncReviewMr(projectRoot, reviewMr.mrRef, reviewMr.head, wsfile);
       if (sync.code === 0) {
         changed = true;
         item(`${sync.path} on ${reviewMr.head.slice(0, 8)}`, { glyph: sym.arrow, color: "gray" });
       } else if (sync.code === 3) {
-        item("not a submodule of this workspace, nothing to sync", { glyph: sym.exists, color: "gray" });
+        item("not a code repo of this workspace, nothing to sync", { glyph: sym.exists, color: "gray" });
       } else {
         failure(sync.message);
         return sync.code;
