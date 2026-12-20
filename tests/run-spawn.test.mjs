@@ -11,7 +11,7 @@ import { buildRunCommand, runTask } from "../src/run.mjs";
 test("buildRunCommand: opencode basic", () => {
   const { cmd, args } = buildRunCommand("opencode", "do x");
   assert.equal(cmd, "opencode");
-  assert.deepEqual(args, ["run", "--format", "json", "--dangerously-skip-permissions", "do x"]);
+  assert.deepEqual(args, ["run", "--format", "json", "do x"]);
 });
 
 test("buildRunCommand: opencode with model", () => {
