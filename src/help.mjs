@@ -285,6 +285,7 @@ export function printWorkspaceHelp() {
         ["setup [file]", "Apply workspace file (.adlc/workspace.yml, path, or URL)"],
         ["init", "Brownfield init: create .adlc/ structure, discover child repos"],
         ["status", "Audit workspace health (branch, dirty, unpushed, SHA drift)"],
+        ["sync-mr <group/project!iid | owner/repo#n> <sha>", "Put a code repo (workspace.git) on a review request's exact head (GitLab MR or GitHub PR)"],
       ]),
     ]),
   );
