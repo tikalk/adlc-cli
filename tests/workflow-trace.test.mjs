@@ -828,12 +828,16 @@ test("empty session leg stays on disk but unindexed (I1 skip-empty)", async () =
   assert.ok(!entries.some((a) => a.path === "steps/s1.session.jsonl"));
 });
 
-test("buildRunCommand threads opencode --session (I1)", async () => {
+test("buildRunCommand never passes opencode --session (adlc-cli 2.17.0 regression)", async () => {
+  // opencode's `run --session <id>` continues an EXISTING session; an id it
+  // has never seen exits 1 with "Session not found". 2.17.0 passed a minted
+  // runId-stepId there and every opencode agent step failed.
   const { buildRunCommand } = await import("../src/run.mjs");
+  const { getRunProfile } = await import("../src/registry.mjs");
   const { args } = buildRunCommand("opencode", "do x", { sessionId: "r1-s1" });
-  const idx = args.indexOf("--session");
-  assert.notEqual(idx, -1);
-  assert.equal(args[idx + 1], "r1-s1");
+  assert.equal(args.indexOf("--session"), -1);
+  assert.ok(!args.includes("r1-s1"));
+  assert.equal(getRunProfile("opencode").sessionFlag, undefined);
 });
 
 test("redactSecrets stays linear on long letter runs", async () => {

@@ -376,9 +376,11 @@ export const RUN_PROFILES = {
     permissionMode: "auto",
     modelFlag: "-m",
     modeFlag: "--agent",
-    // I1: per-step transcript session — opencode run supports --session to
-    // create/continue a named session, which the producer later dumps.
-    sessionFlag: "--session",
+    // No sessionFlag: opencode's `run --session <id>` only continues an
+    // EXISTING session and exits 1 ("Session not found") for an id it has
+    // never seen, so a minted per-step id failed every agent step (2.17.0).
+    // The per-step transcript keeps its stdout leg; the session leg stays
+    // empty until the id opencode reports is captured instead.
     // Interactive handoff form (TTY): full TUI with the prompt auto-sent, which
     // stays resident so the user can answer follow-up questions. NOT
     // `run -i` — on opencode 1.17+ that flag is a no-op (the handler only
