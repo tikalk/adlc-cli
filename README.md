@@ -18,7 +18,7 @@ Works with any skills repo: [adlc-team-skills](https://github.com/tikalk/adlc-te
 ## Quickstart
 
 ```bash
-# Install skills + generate commands + wire events
+# Install skills + generate commands + wire hooks
 npx adlc-cli skills add tikalk/adlc-team-skills -a opencode
 
 # Install skills AND configure team-ai-directives
@@ -31,8 +31,8 @@ npx adlc-cli team setup tikalk/adlc-team-skills -a opencode
 # session, validates structure then writes .adlc/init-options.json
 npx adlc-cli team setup tikalk/adlc-team-skills -a opencode --skip-skills --directives ./team-ai-directives
 
-# Works with any skills repo — events auto-skip if no .events.json
-npx adlc-cli skills add mattpocock/skills -a claude-code --no-events
+# Works with any skills repo — hooks auto-skip if no .hooks.json
+npx adlc-cli skills add mattpocock/skills -a claude-code --no-hooks
 npx adlc-cli skills add addyosmani/agent-skills -a opencode -a cursor
 
 # Run a coding agent headlessly with a task
@@ -51,10 +51,10 @@ npx adlc-cli version
 
 | Command | Description |
 |---------|-------------|
-| `skills add <source> -a <agent>` | Install skills via `npx skills add` + generate commands + wire events |
+| `skills add <source> -a <agent>` | Install skills via `npx skills add` + generate commands + wire hooks |
 | `skills update [-a <agent>]` | Re-generate commands from installed skills; `--pull` re-installs from source |
-| `skills remove [-a <agent>]` | Remove generated commands + event configs; cleans dispatcher + `.events.json` |
-| `skills [-a <agent>]` | Show what's installed per agent + dispatcher + event status |
+| `skills remove [-a <agent>]` | Remove generated commands + hook configs; cleans dispatcher + `.hooks.json` |
+| `skills [-a <agent>]` | Show what's installed per agent + dispatcher + hook status |
 
 ### Team directives
 
@@ -133,7 +133,7 @@ The live SSH transport is the default: `--provider coder` provisions or reuses a
 | Command | Description |
 |----------|-------------|
 | `agent run "<task>" [flags]` | Run a coding agent headlessly with a task |
-| `agent list` | List supported agents, command formats, event support, and run profiles |
+| `agent list` | List supported agents, command formats, hook support, and run profiles |
 | `run "<task>" [flags]` | Top-level alias for `agent run` (runtime contract, ADR-368) |
 
 ### Workflows
@@ -143,6 +143,7 @@ The live SSH transport is the default: `--provider coder` provisions or reuses a
 | `workflow run <source>` | Execute a workflow — YAML path, installed ID, or built-in (`factory` = the outer loop) |
 | `workflow resume <run_id>` | Resume a paused/failed run; gates re-prompt (or bind a `verdict_input` via `--input`) |
 | `workflow status [run_id]` | List runs / show one run's step states |
+| `workflow summary <run_id> [--json]` | One end-of-run message from the run's files: outcome and duration, the failing step and its error, every MR/PR link (`mr_url`/`mr_urls`), the conclusion, each gate's answer and who gave it (`answered_by`, from `ADLC_ANSWERED_BY` when a relay resumes the gate), one line per step, and resumes. Redacted and capped to fit one chat message; no network calls |
 | `workflow validate <source>` | Validate a definition; `--headless` requires gates to declare `verdict_input` |
 | `workflow state …` | LLM-executor helpers: `start/advance/pause/fail/show` (ADR-395) |
 
@@ -177,8 +178,9 @@ refs/factory-runs/<run_id>             git-refs Tier-3 (ADR-393)
 adlc-cli workflow run mission --input spec="Fix auth"
 adlc-cli workflow resume <run_id> --input verdict=approve
 
-# The bundled outer loop: preflight → intent → plan gate → execute → proof of
-# work → completion gate (fails closed; one verdict input per gate)
+# The bundled outer loop: preflight → intent → plan gates → run-branch
+# (mission branch) → execute → proof of work → completion gate
+# (fails closed; one verdict input per gate)
 adlc-cli workflow run factory --input issue_ref=group/repo#12
 adlc-cli workflow resume <run_id> --input verdict_intent=approve
 
@@ -201,9 +203,19 @@ adlc-cli workflow state pause <run_id> --step review      # gate → human
 | `ADLC_WORKFLOW_LEASE_TTL` | Lease TTL in seconds (default 900) |
 | `ADLC_WORKFLOW_PUSH_INTERVAL` | Minimum seconds between pushes of the run ref (`refs/factory-runs/<run_id>`) at step starts (default 60; `0` = every step start; an invalid or negative value means the default). Pauses, run ends and the step right after an answered gate are always pushed at once |
 | `ADLC_WORKSPACE_FILE` | Workspace file path override for `workspace setup` |
+| `ADLC_TARGET_BRANCH` | The branch the run targets. A `context` gate compares its decision list against `origin/<branch>` (fetched once if missing) before trying `origin/HEAD`, `origin/main`, `origin/master`, `main`, `master`. Falls back to the run's `target_branch` input, then `target_branch` in the `WORKFLOW_INPUTS` JSON. Must be a plain branch name (`A-Z a-z 0-9 . _ / + -`, git ref rules); anything else is ignored |
 
 SIGINT/SIGTERM trigger a clean pause (resumable) rather than a corrupt
 partial state.
+
+**Step time limits.** `command` and `prompt` steps take `timeout: <seconds>`
+(default 3600); `shell` steps default to 300. When an agent step hits its
+limit the agent is killed and the step fails with an error that starts
+`timeout: step <id> exceeded <n>s`, so a time-out is not mistaken for an
+agent that failed by itself. The run ends as `failed` with that same error
+and `timed_out: true` (in `state.json` and on the `run_failed` event), and the
+command exits **10** like any other failed run: a time-out is not retried.
+`workflow resume <run_id>` can still run the step again.
 
 Known constraint (inherited upstream): a gate nested inside
 `if`/`switch`/`while` bodies that pauses will re-run the parent control-flow
@@ -232,12 +244,30 @@ out of asking about nothing:
 - A list that could not be built ("Decision list unavailable"), a non-empty list, and a `reject` verdict behave as before.
 - Do not set it on a gate whose real subject is something else (a plan, a merge request): an empty record list would then skip the approval. No bundled workflow sets it.
 
+**Gate payloads: show the approver what they approve (ADR-515).** A step
+before a gate can write `$ADLC_GATE_PAYLOADS/<gate_id>.json`:
+
+```json
+{
+  "title": "Spec gate: per-repo config discovery",
+  "summary": "Drafted spec and plan; no code yet.",
+  "sections": [{ "heading": "Files", "body": "src/config.mjs\ntests/config.test.mjs" }],
+  "artifacts": [{ "label": "Draft MR !12", "url": "https://gitlab.example/g/p/-/merge_requests/12" }]
+}
+```
+
+- The gate shows it under the first line of its `message`, capped at 30 lines / 2000 characters (`…(truncated)` past that), and keeps it in the paused output as `gate_payload`.
+- Only `summary` is required. Up to 8 sections and 8 artifacts; an artifact is kept only with a plain `http(s)` URL. Control characters are stripped. `options` is accepted and ignored in this version.
+- An approval covers what was shown: the paused output keeps `gate_payload_sha`, and an `approve` given after the payload file changed pauses again with the new content (`payload_changed: true`). A `reject` is always honoured.
+- Set `payload: true` on a gate that expects one: with no file it then says `(no agent payload)`. A file that is present but invalid always shows `(no agent payload: <reason>)`. Either way the gate still pauses.
+
 **Agent-step run context and output (ADR-444).** `command` and `prompt` steps
 run the agent with these environment variables:
 
 - `ADLC_RUN_ID` and `ADLC_STEP_ID`.
 - `ADLC_STEP_OUTPUT`, the path `.adlc/workflows/runs/<run_id>/steps/<step_id>.output.json`. Any leftover file there is deleted before the step starts.
 - `ADLC_ISSUE_REF`, only when the run has an `issue_ref` input.
+- `ADLC_GATE_PAYLOADS`, the directory `.adlc/workflows/runs/<run_id>/gate-payloads/`, and `ADLC_UPCOMING_GATES`, the comma-separated ids of the gates not yet passed, wherever they are nested (`if`/`else`, `switch` cases and `default`, loop bodies, a `fan-out` template).
 
 A step can return a few named strings by writing a JSON object to
 `ADLC_STEP_OUTPUT`. The rules:
@@ -252,6 +282,18 @@ later step or gate can read them, for example
 `context.link: "{{ steps.publish-spec.output.mr_url }}"`. If any field breaks
 a rule, the file is ignored with a log line. Stdout is never parsed for
 results.
+
+**A `conclusion` that starts with `blocked:` fails the step.** An agent
+(`command`/`prompt`) step that exits 0 but writes, for example,
+`{"conclusion": "blocked: dependency-gate on #164 (open)"}` has refused its
+work. The engine fails the step with that text as the error (secrets
+redacted, kept on one line), so no later gate pauses with nothing to approve
+and no later step runs. The run ends `failed` and `workflow run` exits 10, a
+logical failure that a lane does not retry. The prefix is case-insensitive
+and may follow whitespace or invisible format characters. The refusal counts
+even when the rest of the file breaks the rules above, because it is read
+before validation. A conclusion that only mentions it later completes as
+before. A blocked step never pauses on a question payload.
 
 **Passing values to a `shell` step: use `env:`, not the script text.** A
 `{{ … }}` expression inside `run` is pasted into the script as text before the
@@ -418,9 +460,9 @@ adlc-cli skills add <source> -a <agent>
   │     .opencode/commands/<name>.md                   inline: embeds skill body
   │                                                    wrapper: references skill
   │
-  └─ 4. Wire events (if .events.json in source)     ← lifecycle hooks
+  └─ 4. Wire hooks (if .hooks.json in source)     ← lifecycle hooks
         .agents/dispatcher.mjs                        generic dispatcher (shipped)
-        .opencode/plugins/adlc-skills-events.ts       agent-native hook config
+        .opencode/plugins/adlc-skills-hooks.ts        agent-native hook config
 ```
 
 Step 1 runs `npx --yes <spec>`. By default the spec follows the running Node:
@@ -436,7 +478,7 @@ exact version (`skills@latest`, `skills@^1.7.0`, …) is ignored with a warning.
 |------|-------------|
 | `-a <agent>` | Target agent (repeatable). Run `agent list` to list. |
 | `-g, --global` | Install to user directory instead of project |
-| `--no-events` | Skip event config generation |
+| `--no-hooks` | Skip hook config generation (`--no-events` still works) |
 | `--prefix <str>` | Namespace command filenames (e.g., `adlc.team-setup.md`) |
 | `--mode <mode>` | `inline` (embeds full skill body) or `wrapper` (references skill by name) |
 | `--skill, -s <name>` | Install/generate for one skill only (use `'*'` for all). The selection is expanded through the source's `.skills-deps.json` closure: borrowers auto-pull their canonical homes (e.g. `--skill architect-implement` also installs `architect-clarify`) |
@@ -447,15 +489,15 @@ exact version (`skills@latest`, `skills@^1.7.0`, …) is ignored with a warning.
 ## Supported agents
 
 24 command agents across 3 command formats (plus a `generic` fallback), 9
-agents with event hooks, 4 run profiles.
+agents with hook support, 4 run profiles.
 
 > **Gemini key split (current behavior):** the agent registry key is
-> `gemini-cli` (skills/commands/events), but the run profile is keyed
+> `gemini-cli` (skills/commands/hooks), but the run profile is keyed
 > `gemini`. So: `skills add -a gemini-cli`, but `agent run -a gemini` — and
 > `agent list` shows gemini-cli without a run profile. Use the two keys as
 > shown.
 
-| Agent | Commands dir | Format | Events | Run |
+| Agent | Commands dir | Format | Hooks | Run |
 |-------|-------------|--------|--------|-----|
 | opencode (1.x + 2.x hybrid plugin) | `.opencode/commands/` | markdown | yes | yes |
 | claude-code | `.claude/commands/` | markdown | yes | yes |
@@ -518,20 +560,20 @@ User-invoked skills (`disable-model-invocation: true` in frontmatter) are meant 
 | `wrapper` | opencode | Ignores `disable-model-invocation` — skill stays available, model calls `skill({name})` |
 | `execution` | claude-code, cursor, copilot, codex | Respects `disable-model-invocation` — skill hidden, body must be inlined |
 
-## Events: lifecycle hooks
+## Hooks: lifecycle hooks
 
-For agents with native hook support (9 agents), the CLI wires event hooks that auto-trigger skills at lifecycle points.
+For agents with native hook support (9 agents), the CLI wires hooks that auto-trigger skills at lifecycle points.
 
-Events are **auto-enabled** when:
-1. The agent supports events
-2. The source repo declares a `.events.json` manifest
-3. `--no-events` is not set
+Hooks are **auto-enabled** when:
+1. The agent supports hooks
+2. The source repo declares a `.hooks.json` manifest (`.events.json` still reads as a deprecated alias until v3)
+3. `--no-hooks` is not set (`--no-events` still works)
 
-### `.events.json` manifest
+### `.hooks.json` manifest
 
 ```json
 {
-  "events": {
+  "hooks": {
     "session_start": [
       { "skill": "team-boot", "description": "Bootstrap session with team context", "timeout": 60 }
     ],
@@ -542,7 +584,7 @@ Events are **auto-enabled** when:
 }
 ```
 
-Repos without `.events.json` get commands only — events are skipped silently.
+Repos without `.hooks.json` get commands only — hooks are skipped silently.
 
 ### The dispatcher: two execution paths
 
@@ -555,9 +597,9 @@ A generic dispatcher (`.agents/dispatcher.mjs`) is shipped to the project. When 
 
 Both paths feed the **stdout → context injection** pipeline.
 
-### 8 canonical events
+### 8 canonical hooks
 
-| Event | Fires when | Body path? | Script path? |
+| Hook | Fires when | Body path? | Script path? |
 |-------|-----------|-----------|-------------|
 | `session_start` | Agent session begins | yes | yes |
 | `session_compact` | Harness compacts history | yes | yes |
@@ -591,7 +633,7 @@ Skill scripts see `ADLC_EVENT` in their environment and the event payload on std
 
 | Agent | Config file | Format | Timeout unit |
 |-------|------------|--------|-------------|
-| opencode (hybrid: V1 `server()` + V2 `setup()`, requires opencode 1.x >= 1.18.29 or any 2.x; project needs `@opencode/plugin` installed for the generated import) | `.opencode/plugins/adlc-skills-events.ts` | TS plugin | seconds |
+| opencode (hybrid: V1 `server()` + V2 `setup()`, requires opencode 1.x >= 1.18.29 or any 2.x; project needs `@opencode/plugin` installed for the generated import) | `.opencode/plugins/adlc-skills-hooks.ts` | TS plugin | seconds |
 | claude-code | `.claude/settings.json` (merged) | JSON nested | seconds |
 | cursor | `.cursor/hooks.json` (merged) | JSON nested | seconds |
 | github-copilot | `.github/hooks/adlc-skills.json` | JSON | seconds |
@@ -612,7 +654,7 @@ Skill scripts see `ADLC_EVENT` in their environment and the event payload on std
 
 ## Self-describing files
 
-Every generated file includes a `<!-- generated by adlc-cli -->` header. Event hook entries carry a `_adlc_skills_cli: true` marker (JSON) or `adlc_skills_marker = true` (TOML). This enables:
+Every generated file includes a `<!-- generated by adlc-cli -->` header. Hook entries carry a `_adlc_skills_cli: true` marker (JSON) or `adlc_skills_marker = true` (TOML). This enables:
 - `remove` to safely delete only our files
 - `upgrade` to overwrite our files while skipping user-modified ones
 

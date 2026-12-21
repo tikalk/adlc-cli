@@ -20,6 +20,7 @@ import {
 import { join, resolve, relative, isAbsolute, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { parseYaml } from "../utils/yaml.mjs";
+import { reviewMrFromEnv, syncReviewMr } from "./workspace-sync-mr.mjs";
 import { readAgent } from "../utils/init-options.mjs";
 import { getAgent } from "../registry.mjs";
 import { expandTilde } from "../source.mjs";
@@ -680,6 +681,34 @@ export async function cmdWorkspaceSetup(args, flags) {
     }
   }
 
+  // 5.4 review MR (adlc-workspace#297, DW onboarding ADR D7): a review pod's
+  // arguments name a merge request. When its project is one of this
+  // workspace's code repos (a `workspace.git` entry not under `.adlc/`; the
+  // `.gitmodules` file is not read), put that repo on the MR's exact head now,
+  // so the review needs no agent step to do it. An MR of the workspace's own repo gets
+  // an isolated worktree with its head; any other project is left alone.
+  const reviewMr = reviewMrFromEnv();
+  if (reviewMr?.error) {
+    failure(reviewMr.error);
+    return 1;
+  }
+  if (reviewMr) {
+    sectionHeader(`review MR ${reviewMr.mrRef}`);
+    item(`$ adlc-cli workspace sync-mr ${reviewMr.mrRef} ${reviewMr.head.slice(0, 8)}`, { glyph: sym.arrow, color: "gray" });
+    if (!dryRun) {
+      const sync = syncReviewMr(projectRoot, reviewMr.mrRef, reviewMr.head, wsfile);
+      if (sync.code === 0) {
+        changed = true;
+        item(`${sync.path} on ${reviewMr.head.slice(0, 8)}`, { glyph: sym.arrow, color: "gray" });
+      } else if (sync.code === 3) {
+        item("not a code repo of this workspace, nothing to sync", { glyph: sym.exists, color: "gray" });
+      } else {
+        failure(sync.message);
+        return sync.code;
+      }
+    }
+  }
+
   // 5.5 workspace.dirs — deterministic empty-dir scaffolding (greenfield)
   const ws = wsfile.workspace || {};
   const dirs = ws.dirs;
@@ -698,6 +727,30 @@ export async function cmdWorkspaceSetup(args, flags) {
       changed = true;
       item(`mkdir -p ${dir}`, { glyph: sym.arrow, color: "gray" });
       if (!dryRun) mkdirSync(target, { recursive: true });
+    }
+  }
+
+  // 5.7 devcontainer trigger — thin `devcontainer up` (no emulation, #101).
+  // Fires on declaration only (.devcontainer/devcontainer.json >
+  // .devcontainer.json > skip), never on a provider flag (ADR-443).
+  // Deterministic, no LLM: exact exit-code propagation, SIGTERM/SIGINT
+  // forwarding, dry-run silence. Fail-fast before skills/agent-led steps.
+  {
+    const { runDevcontainerTrigger } = await import("../utils/devcontainer.mjs");
+    sectionHeader("devcontainer (step 5.7)");
+    const trigger = await runDevcontainerTrigger({
+      projectRoot,
+      dryRun,
+      out: (line) => item(line.replace(/^  → /, ""), { glyph: sym.arrow, color: "gray" }),
+    });
+    if (trigger.ran) {
+      if (trigger.code !== 0) {
+        failure(trigger.error || "devcontainer up failed");
+        return trigger.code || 1;
+      }
+      if (!dryRun) changed = true;
+    } else {
+      item("no devcontainer declaration (skipping)", { glyph: sym.exists, color: "gray" });
     }
   }
 

@@ -1,5 +1,65 @@
 # Changelog
 
+## [2.17.1] - 2026-12-21
+
+### Fixed
+
+- **opencode agent steps run again** (#137) — 2.17.0 passed `opencode run --session <runId>-<stepId>`, but `--session` only continues a session opencode already has, so every opencode agent step exited 1 at once ("Session not found"). The flag is no longer passed. Per-step transcripts keep their stdout leg; the session leg stays empty until the session id opencode reports is recorded instead.
+
+## [2.17.0] - 2026-12-20
+
+### Added
+
+- **`workspace sync-mr <group/project!iid | owner/repo#n> <head-sha>`: a review pod reviews from the workspace checkout** (#128, adlc-workspace#297) — puts a workspace code repo on a merge request's or pull request's exact head, detached, fetched by SHA (GitLab and GitHub alike). The code repos are the `workspace.git` entries of `.adlc/workspace.yml`, minus entries under `.adlc/`; `.gitmodules` is not read, so a workspace without submodules works too. A listed repo that is a submodule is populated with `git submodule update`; any other must already be cloned. The parent's recorded pointer is never staged. An MR of the workspace's own repo gets an isolated worktree, `.adlc/worktrees/factory-review-<sha7>`, so the root stays on the base branch's policy files. `workspace setup` runs it at startup in a review pod (a `/factory-review --pr … --head …` instruction); a malformed review pod fails setup loudly. Exit codes: 0 synced, 1 git failed or the repo is not cloned, 2 usage or an unreadable workspace file, 3 not a code repo of this workspace.
+- **`trigger render --backend argo-events`** (#124, adlc-workspace#147, ADR-511) — reads `factory.triggers` from `.adlc/workspace.yml` and prints the `workspaces.<name>.collectors` Helm values, passing an `open` block through when set. Fail-closed on an unknown kind, workflow or name, a bad `rateLimit` unit, non-positive integers, missing allowlists or a long workspace name.
+- **Per-step transcripts** (#123, M25 G1, adlc-workspace#175) — each step's stdout and agent session dump are recorded next to the run, redacted at capture, capped at 5 MB a file and 20 MB a run ref (over the cap: trimmed, with a `trimmed` retention class). Recording never fails a step.
+- **Per-step memory sampler and live event tee** (#126, adlc-workspace#299 step 1) — every 5 s a cgroup-v2 + agent-process RSS row goes to `steps/<id>.mem.jsonl`, and each agent output line, timestamped and redacted, to `steps/<id>.events.jsonl`. Both are mirrored to stderr, so the pod log keeps the window before an OOM kill, and both count toward the run ref cap.
+
+### Fixed
+
+- **Slack variables no longer reach the coding agent** (#131, adlc-workspace#288) — agent spawns and shell steps drop the Slack token variables through one shared helper; a profile's `envVars` cannot add them back. The runtime half (agentic-container) is a separate follow-up.
+- **A skill name cannot write outside the project** (#129) — `skills add` and `skills update` reject a skill whose `name:` is not a plain file name (separators, `..`, absolute, UNC, drive or NUL), and the final command path must stay inside the agent's commands directory. The skill is skipped with a warning and the command exits non-zero; other skills still install.
+- **Masking an auth header keeps a one-line JSON file valid** (#125, adlc-workspace#284) — the redactor no longer eats the closing quote of a JSON string, so a parked run's `state.json` parses after redaction and the run can resume. Runs already broken this way are not repaired.
+- **Transcript redaction stays fast on large sessions** (#123) — an oversized session is trimmed before it is redacted, and the URL-credentials pattern is bounded, so redaction no longer hangs.
+
+## [2.16.0] - 2026-11-24
+
+### Added
+
+- **`workflow summary <run_id> [--json]`: one end-of-run message** (#119, adlc-workspace#66) — built from the run's own files (`state.json`, `inputs.json`, `log.jsonl`), no network: the outcome and duration, the issue and dispatch, the failing step and its error, every MR/PR link of every step (`mr_url`, `mr_urls`), the conclusion (`execute`'s wins), each gate's answer and who gave it, one line per step, and resumes. Step text is redacted, one line and capped; the text fits one chat message, with `& < >` escaped and `@here`/`@channel`/`@everyone` broken. A gate line needs the engine-recorded step type `gate`. `--json` prints the same data plus `text`. A relay (the agentic-container runtime) posts it in the run thread.
+- **Gates record who answered** (#119) — a gate that was paused and is answered through its verdict input in this run/resume call records `answered_by` from `ADLC_ANSWERED_BY` (a plain id, never starting with `@`). A verdict preset at the start, or one a second gate shares, is not credited. `choice`, `answered_by` and `auto_passed` are now reserved in step output, so no step can supply a gate's fields.
+- **`workspace setup` runs `devcontainer up` when the project declares one** (#93, adlc-workspace#101, ADR-386-amendment-3) — after the directories and before skills: `.devcontainer/devcontainer.json`, else `.devcontainer.json`, else skipped. It shells out to the real devcontainer CLI (no emulation), propagates its exit code, forwards SIGTERM/SIGINT, and fails setup fast on a non-zero exit; `--dry-run` prints the command only. A project with a declaration needs the devcontainer CLI on PATH, otherwise setup fails with "devcontainer CLI not found".
+
+## [2.15.1] - 2026-11-23
+
+### Fixed
+
+- **A step that concludes `blocked:` ends the run** (#118, adlc-workspace#167) — an agent step that exited 0 with a `blocked:` conclusion (for example `factory-mission --plan` refusing on the dependency gate) completed, so the next gate paused with nothing to approve and an approval started `execute` on a refused mission. The step now fails with the conclusion as its error: the run ends `failed` and `workflow run` exits 10, a logical failure that a lane does not retry. The refusal is read from the raw output file before validation, so an invalid sibling field cannot drop it; the error is redacted and kept on one line. Only a gate's boolean `aborted: true` now ends a run `aborted`, so agent-written output can never select that state. Other conclusions are unchanged.
+- **Gates on a target-branch run compare against that branch** (#114) — a run with a target branch (`ADLC_TARGET_BRANCH`, else the `target_branch` input, else `WORKFLOW_INPUTS.target_branch`) builds the gate's decision list against `origin/<target>` first, fetching it once if a `--single-branch` clone lacks it. Before, such a run had no `origin/main` to compare against and every gate said "Decision list unavailable: no target branch". The name must be a plain git branch name; anything else is ignored. Runs without a target branch are unchanged.
+
+## [2.15.0] - 2026-11-22
+
+### Added
+
+- **Gates show an agent-composed payload** (#113, adlc-workspace#164) — a step before a gate may write `runs/<run_id>/gate-payloads/<gate_id>.json` (`summary`, optional `title`, up to 8 `sections`, up to 8 http(s) `artifacts`). Agent steps get `ADLC_GATE_PAYLOADS` and `ADLC_UPCOMING_GATES` (every gate still ahead, wherever it is nested). The gate renders the payload under the first line of its message, capped at 30 lines / 2000 characters; a gate with `payload: true` notes `(no agent payload)` when the file is missing, and an invalid file always shows why. The approval is bound to the shown payload (`gate_payload_sha`): a changed payload re-pauses the gate, after the moved-HEAD halt; a reject is always honoured.
+- **`context.on_empty: pass` on decision gates** (#106) — a gate that lists decision records completes by itself when the list was built and is empty. Opt-in; unset keeps today's behaviour.
+- **Pin the skills installer** (#105) — `ADLC_SKILLS_PACKAGE=skills@<x.y.z>` pins the `npx skills` installer; anything but an exact version is ignored with a warning.
+- **Bundled `factory` spec gate and intent phase** (#111) — the bundled workflow (2.1.0) gains the blocking spec gate with an early draft MR, and an intent phase through `factory-intent` with a single `gate-intent-decisions` record gate.
+
+### Changed
+
+- **`hooks` is the canonical name** (#112) — `.hooks.json` (top-level `hooks`) replaces `.events.json`; `events` keeps working as a deprecated alias until v3, and `.hooks.json` wins when both exist. Install and teardown remove the legacy opencode plugin.
+- **Bundled `factory` workflow calls only existing skills and fails closed** (#104) — preflight → plan → plan gate → implement → proof of work → completion gate; a missing helper script fails the step instead of skipping it. The execute step's limit is one hour (#107).
+
+### Fixed
+
+- **Fast agent failures are retryable** (#110) — an agent that exits non-zero within 60 s of spawn is an infrastructure failure: the run exits 1 (the lane retries) instead of 10. Step time-out kills stay logical failures.
+- **A step time-out says so** (#107) — the error names the step and the limit in seconds.
+- **A run that throws exits 10** (#108) — an engine error while running a step saves the run failed and exits 10, so the lane no longer retries an error that cannot succeed.
+- **Run state is pushed at once after an answered gate** (#109) — the step after a gate is saved to the remote without the 60-second throttle, so a lost pod no longer restores to an already-answered gate.
+- **Claude Code hooks are emitted as matcher groups** (#94) — generated hooks were flat entries that Claude Code silently skipped.
+- **Workspace setup re-runs are idempotent** (#91) — setup's own change to `.adlc/init-options.json` no longer blocks `--link` on a second run.
+
 ## [2.14.0] - 2026-11-19
 
 ### Added

@@ -17,7 +17,11 @@ export function extractAssistantTexts(record) {
   const pushText = (v) => {
     if (typeof v === "string" && v) out.push(v);
   };
-  const parts = record.message?.content ?? record.content;
+  const parts = record.message?.content ?? record.content ?? record.parts;
+  if (typeof parts === "string") {
+    pushText(parts);
+    return out;
+  }
   if (Array.isArray(parts)) {
     for (const p of parts) {
       if (typeof p === "string") pushText(p);

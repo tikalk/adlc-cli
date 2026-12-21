@@ -123,8 +123,13 @@ test("O1: agent steps see ADLC_RUN_ID, ADLC_STEP_ID, ADLC_STEP_OUTPUT, ADLC_ISSU
   assert.deepEqual(seen, {
     ADLC_RUN_ID: "r26",
     ADLC_STEP_ID: "intent",
+    // No ADLC_AGENT_SESSION_ID: no agent profile declares a sessionFlag
+    // (opencode's --session cannot create a session; registry.mjs).
     ADLC_STEP_OUTPUT: OUT_PATH(dir),
     ADLC_STEP_QUESTION: join(dir, ".adlc", "workflows", "runs", "r26", "questions", "intent.json"),
+    // Gate payload dir (ADR-515, adlc-workspace#164); no gate ahead, so no
+    // ADLC_UPCOMING_GATES.
+    ADLC_GATE_PAYLOADS: join(dir, ".adlc", "workflows", "runs", "r26", "gate-payloads"),
     ADLC_ISSUE_REF: "g/p#26",
   });
 });
@@ -503,6 +508,15 @@ test("redactSecrets masks URL userinfo, token formats and secret env values", as
   // A value on the next line (YAML, folded header) is masked too.
   assert.equal(redactSecrets("Authorization:\n  Bearer abc", env), "Authorization:\n  Bearer ***");
   assert.equal(redactSecrets("private-token:\r\n  glpat-free-form-x", env), "private-token:\r\n  ***");
+  // 284: an Authorization mention inside a one-line JSON string must not eat
+  // the string's closing quote (park masks state.json in place; resume parses it).
+  {
+    const state = JSON.stringify({ steps: [{ id: "s1", output: "agent said use Authorization: Bearer abc123 then done" }] });
+    const redacted = redactSecrets(state, env);
+    assert.match(redacted, /Authorization: Bearer \*\*\*/);
+    assert.doesNotMatch(redacted, /abc123/);
+    JSON.parse(redacted);
+  }
   // A scheme with no value masks the scheme word and leaves the next line alone.
   assert.equal(redactSecrets("Authorization: Bearer\nnext line", env), "Authorization: ***\nnext line");
   assert.equal(redactSecrets("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig", env), "jwt ***");

@@ -6,6 +6,7 @@ import { StepBase, StepContext, StepResult, StepStatus, typeName } from "../base
 import { evaluateExpression } from "../expressions.mjs";
 import { prepareStepOutput, readStepOutput, runContextEnv } from "./agent.mjs";
 import { redactSecrets } from "../redact.mjs";
+import { stripSlackEnv } from "../../utils/slack-env.mjs";
 
 // Re-exported for existing consumers/tests; the implementation lives in
 // ../redact.mjs so the refs transport can redact without importing a step.
@@ -66,7 +67,9 @@ export class ShellStep extends StepBase {
     // The run context wins over `env:` (ADLC_* names are refused there).
     const runEnv = runContextEnv(context, config);
     prepareStepOutput(runEnv.ADLC_STEP_OUTPUT);
-    const env = { ...process.env, ...stepEnv, ...runEnv };
+    // 288: workflow shell steps never carry Slack vars either — same
+    // strip as agent spawn (a shell step listing env must show none).
+    const env = stripSlackEnv({ ...process.env, ...stepEnv, ...runEnv });
     if (context.workflowDir) {
       env.ADLC_WORKFLOW_DIR = context.workflowDir;
     } else {

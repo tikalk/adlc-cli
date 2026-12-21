@@ -56,10 +56,10 @@ jobs:
             exit 1
           fi
 
+      # Trusted Publishing (OIDC) only: no NPM_TOKEN fallback, so a broken
+      # trusted-publisher config fails loudly instead of failing with EOTP.
       - name: Publish to npm
         run: npm publish --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Create GitHub Release
         run: gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"

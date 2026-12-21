@@ -4,6 +4,7 @@
 // adlc-cli's run.mjs profiles (registry.mjs) instead of the specify
 // integration CLI — the ADR-390 adaptation.
 
+import { gatePayloadsDir } from "../gate-payload.mjs";
 import { StepBase, StepResult, StepStatus, typeName } from "../base.mjs";
 import { evaluateExpression } from "../expressions.mjs";
 import { runTask } from "../../run.mjs";
@@ -12,8 +13,50 @@ import { readAgent } from "../../utils/init-options.mjs";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { currentHeadSha } from "../gate-context.mjs";
+import { redactSecrets } from "../redact.mjs";
+import { dumpAgentSession, recordStepTranscript, startEventTee, startMemSampler } from "../trace.mjs";
+
+// I1: session identity for the step. Opencode-only: runAgentStep mints a
+// per-step id (runId-stepId) and passes it as `opencode run --session`, so
+// the post-step dump reads back this step's own agent session. Other agents
+// have no session flag — sessionDump stays unset, session leg stays empty
+// and unindexed, stdout-only (never fails the run).
+export function stepSessionId({ runId, stepId, sessionId } = {}) {
+  if (sessionId === null) return null;
+  if (typeof sessionId === "string" && sessionId !== "") return sessionId;
+  if (typeof runId === "string" && typeof stepId === "string" && SAFE_ID.test(runId) && SAFE_ID.test(stepId)) {
+    return `${runId}-${stepId}`;
+  }
+  return null;
+}
+
+export async function captureStepTranscript({ projectRoot, runId, stepId, stdout, sessionDump, sessionId } = {}) {
+  try {
+    if (!projectRoot || !runId || !stepId) return { ok: true, skipped: true, reason: "bad-ids" };
+    if (!SAFE_ID.test(runId) || !SAFE_ID.test(stepId)) return { ok: true, skipped: true, reason: "bad-ids" };
+    const runDir = join(projectRoot, ".adlc", "workflows", "runs", runId);
+    const resolvedSessionId = sessionId === null ? null : (stepSessionId({ runId, stepId, sessionId })
+      ?? (typeof process.env.ADLC_AGENT_SESSION_ID === "string" && process.env.ADLC_AGENT_SESSION_ID !== "" ? process.env.ADLC_AGENT_SESSION_ID : null));
+    const dump =
+      typeof sessionDump === "function"
+        ? sessionDump.length > 0 ? (async () => sessionDump(resolvedSessionId)) : sessionDump
+        : resolvedSessionId ? (async () => dumpAgentSession(resolvedSessionId)) : null;
+    return await recordStepTranscript(runDir, stepId, { stdout: stdout ?? "", sessionDump: dump });
+  } catch {
+    return { ok: true, skipped: true, reason: "capture-failed" };
+  }
+}
 
 const rid = (config) => `'${config.id ?? "?"}'`;
+
+// ADR-542: an agent that exits non-zero within this many seconds of spawn is
+// an infrastructure failure (retryable), not a logical one. The env override
+// is a test seam (kept out of README on purpose); production stays at 60.
+// Read lazily so tests can set the override after module load.
+export function fastFailureThresholdSeconds() {
+  const raw = Number(process.env.ADLC_FAST_FAILURE_THRESHOLD_SECONDS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 60;
+}
 
 // Resolve the agent key: step > workflow default (context) > project default
 // (.adlc/init-options.json). Returns null when nothing resolves — the step
@@ -85,20 +128,42 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
   let exit = { code: null, signal: null };
   let timedOut = false;
   let timer = null;
+  // 299 step 1: burst visibility for the step's whole attempt. The memory
+  // sampler appends cgroup+agent-child-RSS rows every 5s; the event tee timestamps each
+  // agent stdout line as it streams. Both land next to the transcript files
+  // so a burst maps to agent output by time. Capture-time redact: the tee
+  // masks each line with the agent's env before writing (never raw).
+  const stepRunDir = join(context.projectRoot, ".adlc", "workflows", "runs", context.runId);
+  let stopMem = async () => {};
+  let eventTee = () => {};
+  eventTee.close = async () => {};
 
   let taskHandle;
   try {
+    // I1: per-step session for the transcript dump (opencode-only). Minted
+    // from run+step ids so the post-step dump reads this step's own session.
+    const agentSessionId = stepSessionId({ runId: context.runId, stepId: config.id });
+    if (agentSessionId && profile.sessionFlag) runEnv.ADLC_AGENT_SESSION_ID = agentSessionId;
+    eventTee = startEventTee(stepRunDir, config.id);
     taskHandle = runTask({
       profile,
       prompt,
       model,
       mode,
+      sessionId: profile.sessionFlag ? agentSessionId : undefined,
       cwd: context.projectRoot || process.cwd(),
       env: runEnv,
       onLine: (line) => {
         stdout += line + "\n";
+        // H3: redact with the full spawn env (same as shell steps), not the
+        // ~7 ADLC_* run vars — fewer masks means cleartext secrets in the ref.
+        try { eventTee(redactSecrets(line, { ...process.env, ...runEnv })); } catch {}
       },
     });
+    // H2: sample the agent child's RSS by pid. Started post-spawn: a step
+    // that never spawns leaves no sampler behind, and a failed start hits
+    // the catch below with stopMem still a no-op.
+    stopMem = startMemSampler(stepRunDir, config.id, { agentPid: taskHandle.pid });
   } catch (err) {
     return new StepResult({
       status: StepStatus.FAILED,
@@ -107,6 +172,9 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
     });
   }
   const { promise, kill } = taskHandle;
+  // ADR-542: the fast-failure clock starts at spawn, so a cold-pod crash or
+  // gateway blip at start-up is told apart from a wrong answer later on.
+  const spawnedAt = process.hrtime.bigint();
 
   if (timeoutSec && Number.isFinite(timeoutSec) && timeoutSec > 0) {
     timer = setTimeout(() => {
@@ -126,6 +194,8 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
     exit = await promise;
   } finally {
     if (timer) clearTimeout(timer);
+    await stopMem();
+    await eventTee.close();
     process.off("SIGINT", onInt);
   }
 
@@ -141,20 +211,77 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
 
   if (process.listenerCount("SIGINT") > 0 && exit.signal === "SIGINT") {
     output.interrupted = true;
+    await emitStepTranscript(context, config, output);
     return new StepResult({
       status: StepStatus.FAILED,
       error: `Agent step ${rid(config)} interrupted (SIGINT).`,
       output,
     });
   }
-  if (exit.code !== 0) {
+  // The step's own time limit killed the agent. It is still a failed step
+  // (the run fails and exits 10, as before), but it is reported apart from an
+  // agent that failed by itself: the error starts with "timeout:", names the
+  // step and the limit, and the output carries timed_out / timeout_seconds.
+  if (timedOut && exit.code !== 0) {
+    output.timed_out = true;
+    output.timeout_seconds = timeoutSec;
+    // Elapsed is still recorded (F6 pins it): a timeout is a hung agent, not
+    // a cold-pod crash, so the run stays a logical failure (exit 10) with
+    // elapsed but no fast_failure mark.
+    const agentElapsedSeconds = Number(process.hrtime.bigint() - spawnedAt) / 1e9;
+    output.agent_elapsed_seconds = Math.round(agentElapsedSeconds * 10) / 10;
+    await emitStepTranscript(context, config, output);
     return new StepResult({
       status: StepStatus.FAILED,
-      error: `Agent step ${rid(config)} exited with code ${exit.code ?? "signal " + exit.signal}.`,
+      error:
+        `timeout: step ${config.id ?? "?"} exceeded ${timeoutSec}s: the agent was killed by the step's time limit, ` +
+        `it did not fail by itself (set 'timeout:' on the step to change the limit).`,
+      output,
+    });
+  }
+  if (exit.code !== 0) {
+    // ADR-542: non-zero exit within the threshold of spawn is classified as
+    // an infrastructure failure; the engine persists it on the run state so
+    // the command boundary exits with the retryable code. A kill by the
+    // step's own timeout is the opposite signal (a hung agent, not a cold
+    // pod) — it stays a logical failure, so the dead `timedOut` flag gates
+    // the mark here.
+    const agentElapsedSeconds = Number(process.hrtime.bigint() - spawnedAt) / 1e9;
+    const fastFailure = !timedOut && agentElapsedSeconds < fastFailureThresholdSeconds();
+    output.agent_elapsed_seconds = Math.round(agentElapsedSeconds * 10) / 10;
+    if (fastFailure) output.fast_failure = true;
+    await emitStepTranscript(context, config, output);
+    return new StepResult({
+      status: StepStatus.FAILED,
+      error:
+        `Agent step ${rid(config)} exited with code ${exit.code ?? "signal " + exit.signal}.` +
+        (fastFailure
+          ? ` The agent failed ${Math.round(agentElapsedSeconds)}s after start — classified as an infrastructure failure (retryable; ADR-542), not a wrong answer.`
+          : ""),
       output,
     });
   }
   Object.assign(output, readStepOutput(runEnv.ADLC_STEP_OUTPUT, rid(config)));
+  // A refusal ends the run (adlc-workspace#167): a step whose conclusion
+  // starts with `blocked:` (a dependency gate, no issue, a refused publish)
+  // FAILS even though the agent exited 0, so no later gate pauses with
+  // nothing to approve and no later step runs. A logical failure — never
+  // fast_failure — so `workflow run` exits 10 and the lane does not retry.
+  // Checked before the question payload: a refused step never asks. Read from
+  // the raw file, not the validated merge: one invalid sibling field drops
+  // the whole object, and the refusal must still end the run (fail closed).
+  const blocked = readBlockedConclusion(runEnv.ADLC_STEP_OUTPUT);
+  if (blocked !== null) {
+    await emitStepTranscript(context, config, output);
+    return new StepResult({
+      status: StepStatus.FAILED,
+      // Agent-written text: redact secrets with the env the agent ran with,
+      // and keep it on one line (it reaches run_failed and the runtime log).
+      // Redact the whole text first, then collapse and cap it.
+      error: `Agent step ${rid(config)}: ${redactSecrets(blocked, { ...process.env, ...runEnv }).replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim().slice(0, MAX_OUTPUT_VALUE)}`,
+      output,
+    });
+  }
   // Question payload (adlc-workspace#148): after exit 0, a valid
   // runs/<run_id>/questions/<step_id>.json pauses the run with kind=question
   // instead of completing. Invalid payloads keep COMPLETED with a warning.
@@ -162,29 +289,79 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
   if (question.valid) {
     const pauseCount = priorPauseCount(context, config) + 1;
     if (pauseCount > MAX_QUESTION_PAUSES) {
+      await emitStepTranscript(context, config, { ...output, pause_count: pauseCount });
       return new StepResult({
         status: StepStatus.FAILED,
         error: `Agent step ${rid(config)}: blocked: question budget exhausted (max ${MAX_QUESTION_PAUSES} pauses per step per run).`,
         output: { ...output, pause_count: pauseCount },
       });
     }
+    const pausedOutput = {
+      ...output,
+      kind: "question",
+      answer_input: `answer_${config.id}`,
+      payload: question.payload,
+      head_sha: currentHeadSha(context.projectRoot) ?? "unknown",
+      pause_count: pauseCount,
+    };
+    await emitStepTranscript(context, config, pausedOutput);
     return new StepResult({
       status: StepStatus.PAUSED,
-      output: {
-        ...output,
-        kind: "question",
-        answer_input: `answer_${config.id}`,
-        payload: question.payload,
-        head_sha: currentHeadSha(context.projectRoot) ?? "unknown",
-        pause_count: pauseCount,
-      },
+      output: pausedOutput,
     });
   }
   if (question.present) {
     console.error(`[workflow] step ${rid(config)}: question payload ignored (${question.why})`);
     output.question_warning = `question payload ignored: ${question.why}`;
   }
+  await emitStepTranscript(context, config, output);
   return new StepResult({ status: StepStatus.COMPLETED, output });
+}
+
+// ── blocked conclusion (adlc-workspace#167) ───────────────────────────────
+// The step's `conclusion` when it starts with `blocked:` (any case, after
+// whitespace and invisible format characters such as U+200B), else null.
+// Independent of the all-or-nothing output validation: a file the merge
+// rejects (a non-string sibling, too many fields, an over-long value, a
+// reserved key) or that does not parse as JSON still carries the refusal.
+// The caller redacts the whole text before it caps it.
+const BLOCKED_PREFIX = /^[\s\p{Cf}]*blocked:/iu;
+// Every "conclusion": "<string>" in a file that does not parse, whole (the
+// file is already bounded by MAX_OUTPUT_FILE).
+const CONCLUSION_IN_RAW = /"conclusion"\s*:\s*"((?:[^"\\]|\\.)*)/g;
+
+// Decode a JSON string body tolerantly: valid escapes are decoded one by one
+// (so `\u0067lpat-…` is redacted as `glpat-…`), invalid ones are left as they
+// are, and raw control characters are kept for the caller to collapse.
+function decodeJsonStringBody(body) {
+  const simple = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+  return body.replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt])/g, (_, e) =>
+    e[0] === "u" ? String.fromCharCode(parseInt(e.slice(1), 16)) : simple[e]);
+}
+
+function readBlockedConclusion(path) {
+  if (!path || !existsSync(path)) return null;
+  let raw;
+  try {
+    raw = readFileSync(path, "utf-8");
+  } catch {
+    // Unreadable: the merge reads nothing from it either; the step keeps
+    // today's outcome (only a readable `blocked:` changes it).
+    return null;
+  }
+  if (raw.length > MAX_OUTPUT_FILE) raw = raw.slice(0, MAX_OUTPUT_FILE);
+  const candidates = [];
+  try {
+    const data = JSON.parse(raw);
+    if (data && typeof data === "object" && !Array.isArray(data) && typeof data.conclusion === "string") {
+      candidates.push(data.conclusion);
+    }
+  } catch {
+    // Not JSON: every "conclusion" string in the text counts, decoded.
+    for (const m of raw.matchAll(CONCLUSION_IN_RAW)) candidates.push(decodeJsonStringBody(m[1]));
+  }
+  const hit = candidates.find((c) => BLOCKED_PREFIX.test(c));
+  return hit === undefined ? null : hit.replace(/^[\s\p{Cf}]+/u, "");
 }
 
 // ── question payload (adlc-workspace#148) ─────────────────────────────────
@@ -249,7 +426,9 @@ function priorPauseCount(context, config) {
 
 // ── run context + structured step output (ADR-444) ─────────────────────────
 
-const RESERVED_OUTPUT_KEYS = new Set(["integration", "model", "input", "stdout", "stderr", "exit_code", "interrupted"]);
+// `choice`, `answered_by` and `auto_passed` are a gate's own fields: no step
+// output may supply them (adlc-workspace#66, the end-of-run summary).
+const RESERVED_OUTPUT_KEYS = new Set(["integration", "model", "input", "stdout", "stderr", "exit_code", "interrupted", "choice", "answered_by", "auto_passed"]);
 const OUTPUT_KEY = /^[a-z][a-z0-9_]{0,39}$/;
 const MAX_OUTPUT_ENTRIES = 16;
 const MAX_OUTPUT_VALUE = 2048;
@@ -322,9 +501,41 @@ export function runContextEnv(context, config) {
       env.ADLC_STEP_ANSWERS = join(context.projectRoot, ".adlc", "workflows", "runs", runId, "answers", `${stepId}.json`);
     }
   }
+  // Gate payloads (ADR-515): where a step may write
+  // gate-payloads/<gate_id>.json, and which gates are still ahead.
+  const payloads = gatePayloadsDir(context.projectRoot, runId);
+  if (payloads) env.ADLC_GATE_PAYLOADS = payloads;
+  const upcoming = (context.gateIds ?? []).filter((id) => context.steps?.[id]?.status !== "completed");
+  if (upcoming.length) env.ADLC_UPCOMING_GATES = upcoming.join(",");
   const issueRef = context.inputs?.issue_ref;
   if (typeof issueRef === "string" && issueRef !== "") env.ADLC_ISSUE_REF = issueRef;
   return env;
+}
+
+// Post-step transcript capture (ADR-548, fail-soft): runs at every agent-step
+// exit point after `output` is final. Never throws, never changes the result.
+async function emitStepTranscript(context, config, output) {
+  try {
+    const stepId = typeof config.id === "string" ? config.id : null;
+    const runId = typeof context.runId === "string" ? context.runId : null;
+    if (!stepId || !runId || !context.projectRoot) return;
+    // Session dump is opencode-only: only pass a sessionId when the step ran
+    // an agent whose profile has a sessionFlag, else skip the sqlite lookup.
+    const agentKey = config.integration ?? context.defaultIntegration ?? null;
+    let hasSessionFlag = false;
+    try {
+      hasSessionFlag = Boolean(agentKey && getRunProfile(agentKey).sessionFlag);
+    } catch {
+      hasSessionFlag = false;
+    }
+    await captureStepTranscript({
+      projectRoot: context.projectRoot,
+      runId,
+      stepId,
+      stdout: output?.stdout ?? "",
+      sessionId: hasSessionFlag ? stepSessionId({ runId, stepId }) : null,
+    });
+  } catch {}
 }
 
 // The step's structured result: a flat object of short strings, merged only

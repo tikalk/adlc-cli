@@ -6,6 +6,7 @@
 // a JS sliding-window semaphore, KeyboardInterrupt → SIGINT maps to PAUSED,
 // and the `integration: auto` sentinel resolves from .adlc/init-options.json.
 
+import { gateStepIds } from "./gate-payload.mjs";
 import {
   closeSync,
   copyFileSync,
@@ -468,6 +469,16 @@ export class RunState {
     // Persisted only when set, so runs without context gates are unchanged.
     this.runStartSha = null;
     this.lastApprovedSha = null;
+    // True when the run failed because a step was killed by its own time
+    // limit (persisted as `timed_out` only when set, and carried on the
+    // run_failed event). It is a label for whoever reads the run: the status
+    // stays "failed" and the exit code stays 10 (not retried).
+    this.timedOut = false;
+    // True when the run failed because an agent step exited non-zero within
+    // the fast-failure threshold of spawn (ADR-542; persisted as
+    // `fast_failure` only when set). The CLI exits with the retryable code
+    // for such a run; the status stays "failed".
+    this.fastFailure = false;
     // Async mutex serializing save()/appendLog file writes — the JS analogue
     // of upstream's _lock/_log_lock pair (single-threaded JS needs it only
     // across await points during concurrent fan-out).
@@ -517,6 +528,8 @@ export class RunState {
       };
       if (this.runStartSha !== null) stateData.run_start_sha = this.runStartSha;
       if (this.lastApprovedSha !== null) stateData.last_approved_sha = this.lastApprovedSha;
+      if (this.timedOut === true) stateData.timed_out = true;
+      if (this.fastFailure === true) stateData.fast_failure = true;
       atomicWriteJson(join(this.runsDir, "state.json"), stateData);
       atomicWriteJson(join(this.runsDir, "inputs.json"), { inputs: this.inputs });
     });
@@ -618,6 +631,9 @@ export class RunState {
     // Optional (absent in state files written before context gates existed).
     state.runStartSha = typeof stateData.run_start_sha === "string" ? stateData.run_start_sha : null;
     state.lastApprovedSha = typeof stateData.last_approved_sha === "string" ? stateData.last_approved_sha : null;
+    state.timedOut = stateData.timed_out === true;
+    // Absent in state files written before ADR-542 existed.
+    state.fastFailure = stateData.fast_failure === true;
 
     const inputsPath = join(runsDir, "inputs.json");
     if (existsSync(inputsPath)) {
@@ -796,6 +812,8 @@ export class WorkflowEngine {
       projectRoot: String(this.projectRoot),
       runId: state.runId,
       workflowDir,
+      gateIds: gateStepIds(definition.steps),
+      suppliedInputs: Object.keys(inputs ?? {}),
     });
     context.gateRun = { runStartSha: state.runStartSha, lastApprovedSha: state.lastApprovedSha };
 
@@ -835,7 +853,13 @@ export class WorkflowEngine {
     } else if (state.status === RunStatus.COMPLETED) {
       this.emit("run_completed", { run_id: state.runId });
     } else if (state.status === RunStatus.FAILED || state.status === RunStatus.ABORTED) {
-      this.emit("run_failed", { run_id: state.runId, error: state.error, status: state.status });
+      this.emit("run_failed", {
+        run_id: state.runId,
+        error: state.error,
+        status: state.status,
+        ...(state.timedOut === true ? { timed_out: true } : {}),
+        ...(state.fastFailure === true ? { fast_failure: true } : {}),
+      });
     }
     try {
       // Trace: close the bundle (retention) before the ref is pushed, so a
@@ -899,6 +923,8 @@ export class WorkflowEngine {
       projectRoot: String(this.projectRoot),
       runId: state.runId,
       workflowDir: state.workflowDir,
+      gateIds: gateStepIds(definition.steps),
+      suppliedInputs: Object.keys(inputs ?? {}),
     });
     context.isResume = true;
     context.gateRun = { runStartSha: state.runStartSha, lastApprovedSha: state.lastApprovedSha };
@@ -911,6 +937,8 @@ export class WorkflowEngine {
     }
 
     state.error = null;
+    state.timedOut = false;
+    state.fastFailure = false;
     state.status = RunStatus.RUNNING;
     await state.save();
     // Trace: resume keeps the original manifest identity and appends a marker.
@@ -1137,7 +1165,10 @@ export class WorkflowEngine {
           return;
         }
 
-        if (result.output.aborted) {
+        // Strict: only a gate's boolean `true` aborts. Agent step output is
+        // merged as strings and must never select the aborted state
+        // (adlc-workspace#167 security review).
+        if (result.output.aborted === true) {
           state.status = RunStatus.ABORTED;
           state.error = result.error;
           await state.appendLog({ event: "workflow_aborted", step_id: stepId });
@@ -1153,6 +1184,17 @@ export class WorkflowEngine {
 
         state.status = RunStatus.FAILED;
         state.error = result.error;
+        // A step killed by its own time limit: the run is marked, so a
+        // reader can tell a time-out from an agent failure. The exit code
+        // does not change (failed, 10).
+        state.timedOut = result.output?.timed_out === true;
+        if (state.timedOut) {
+          await state.appendLog({ event: "step_timed_out", step_id: stepId, timeout_seconds: result.output?.timeout_seconds ?? null });
+        }
+        // ADR-542: a fast agent failure marks the whole run retryable; the
+        // flag persists so the command boundary can classify after the
+        // engine process context is gone.
+        if (result.output?.fast_failure === true) state.fastFailure = true;
         await state.appendLog({ event: "step_failed", step_id: stepId, error: result.error });
         await state.save();
         if (this.onStepComplete !== null) {
@@ -1289,7 +1331,7 @@ export class WorkflowEngine {
       if (rec.status === StepStatus.PAUSED) return RunStatus.PAUSED;
       if (rec.status === StepStatus.FAILED) {
         const out = rec.output ?? {};
-        if (out.aborted) return RunStatus.ABORTED;
+        if (out.aborted === true) return RunStatus.ABORTED;
         if (template.continue_on_error !== true) return RunStatus.FAILED;
       }
       return null;
@@ -1345,6 +1387,8 @@ export class WorkflowEngine {
       const haltRec = context.steps[itemId(haltedAt)];
       if (haltRec && typeof haltRec === "object") {
         state.error = haltRec.error ?? null;
+        // The halting item decides, not whichever item failed last in time.
+        state.timedOut = haltedStatus === RunStatus.FAILED && haltRec.output?.timed_out === true;
       }
       return slots.slice(0, haltedAt + 1);
     }
