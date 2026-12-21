@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.17.1] - 2026-12-21
+
+### Fixed
+
+- **opencode agent steps run again** (#137) — 2.17.0 passed `opencode run --session <runId>-<stepId>`, but `--session` only continues a session opencode already has, so every opencode agent step exited 1 at once ("Session not found"). The flag is no longer passed. Per-step transcripts keep their stdout leg; the session leg stays empty until the session id opencode reports is recorded instead.
+
 ## [2.17.0] - 2026-12-20
 
 ### Added
