@@ -26,9 +26,9 @@ function buildCommandFromProfile(profile, prompt, { model, mode, requireApproval
     args.push(profile.modelFlag, model);
   }
 
-  // I1: opencode-only per-step session. The producer pre-creates a session id
-  // per step and dumps it post-step; other agents have no session flag, so a
-  // sessionId for them stays stdout-only (never fails the run).
+  // I1: per-step session, only for a profile that declares a sessionFlag
+  // (none does today: opencode's --session cannot create a session, see
+  // registry.mjs). Without one, a sessionId stays stdout-only.
   if (sessionId && profile.sessionFlag) {
     args.push(profile.sessionFlag, sessionId);
   }
