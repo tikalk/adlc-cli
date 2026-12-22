@@ -93,6 +93,8 @@ steps (git, dirs) run directly; agent-led steps go through `agent run`.
 provider path refuses `--dry-run` rather than provisioning a workspace just to
 preview it.
 
+Child-repo pull requests are reviewed under the adlc-workspace review policy (adlc-workspace#351).
+
 ### Provider transport (remote workspaces)
 
 `workspace setup`, `agent run`, `workflow run`, and `workflow resume` accept
