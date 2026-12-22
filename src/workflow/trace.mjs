@@ -399,8 +399,114 @@ export function finalizeTrace(runDir, state, { sampleRate } = {}) {
   return manifest;
 }
 
-const ARTIFACT_FIELDS = ["media_type", "storage_uri", "retention_class", "sensitivity", "producing_event"];
+const ARTIFACT_FIELDS = ["media_type", "storage_uri", "retention_class", "sensitivity", "producing_event", "storage"];
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const STORAGE_SCHEMES = ["git-ref", "s3", "unavailable"];
+
+/** Default max bytes for a step log file (5 MiB). Override with ADLC_STEP_LOG_MAX_BYTES. */
+export function stepLogMaxBytes() {
+  const raw = process.env.ADLC_STEP_LOG_MAX_BYTES;
+  if (raw === undefined || raw === "") return 5 * 1024 * 1024;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 5 * 1024 * 1024;
+}
+
+/**
+ * Truncate text to maxBytes using head+tail strategy.
+ * Keeps the first ~half and last ~half, inserting a marker line.
+ * Returns { text, truncated, originalSize }.
+ */
+export function truncateLog(text, maxBytes) {
+  const encoder = new TextEncoder();
+  const originalSize = encoder.encode(text).length;
+  if (originalSize <= maxBytes) {
+    return { text, truncated: false, originalSize };
+  }
+
+  const markerReserve = 200;
+  const available = Math.max(0, maxBytes - markerReserve);
+  const headBytes = Math.floor(available / 2);
+  const tailBytes = available - headBytes;
+
+  const bytes = encoder.encode(text);
+  let headEnd = 0;
+  let headCount = 0;
+  while (headEnd < bytes.length && headCount < headBytes) {
+    if ((bytes[headEnd] & 0xC0) !== 0x80) headCount++;
+    headEnd++;
+  }
+
+  let tailStart = bytes.length;
+  let tailCount = 0;
+  while (tailStart > headEnd && tailCount < tailBytes) {
+    tailStart--;
+    if ((bytes[tailStart] & 0xC0) !== 0x80) tailCount++;
+  }
+
+  const headText = text.slice(0, headEnd);
+  const tailText = text.slice(tailStart);
+  const omittedLines = text.slice(headEnd, tailStart).split("\n").length - 1;
+  const marker = "\n--- " + originalSize + " bytes total, " + omittedLines + " lines omitted ---\n";
+
+  return {
+    text: headText + marker + tailText,
+    truncated: true,
+    originalSize,
+  };
+}
+
+/**
+ * Capture a step log: redact, truncate, write to steps/<step>.log,
+ * and index in artifacts.json. Fail-soft: never throws.
+ */
+export function captureStepLog(runDir, stepId, rawText, env = process.env) {
+  try {
+    const safeStepId = stepId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const stepsDir = join(runDir, "steps");
+    try { mkdirSync(stepsDir, { recursive: true }); } catch {}
+
+    const logPath = join(stepsDir, safeStepId + ".log");
+    const redacted = redactSecrets(rawText, env);
+    const maxBytes = stepLogMaxBytes();
+    const { text, truncated, originalSize } = truncateLog(redacted, maxBytes);
+
+    writeFileSync(logPath, text, "utf-8");
+    const sha = sha256Hex(text);
+    const size = new TextEncoder().encode(text).length;
+
+    recordArtifact(runDir, {
+      path: "steps/" + safeStepId + ".log",
+      media_type: "text/plain",
+      storage_uri: "git-ref://steps/" + safeStepId + ".log",
+      storage: "git-ref",
+      size,
+      original_size: originalSize,
+      truncated,
+      content_sha256: sha,
+      retention_class: "transcript",
+      sensitivity: "redacted",
+      producing_event: "step_completed",
+    });
+
+    return { ok: true, path: logPath, truncated, originalSize };
+  } catch (err) {
+    // Fail-soft: index as unavailable
+    try {
+      const safeStepId = stepId.replace(/[^a-zA-Z0-9_-]/g, "_");
+      recordArtifact(runDir, {
+        path: "steps/" + safeStepId + ".log",
+        media_type: "text/plain",
+        storage_uri: "unavailable://steps/" + safeStepId + ".log",
+        storage: "unavailable",
+        size: 0,
+        retention_class: "transcript",
+        sensitivity: "redacted",
+        producing_event: "step_completed",
+      });
+    } catch {}
+    return { ok: false, error: String(err.message ?? err) };
+  }
+}
 
 // Append a content-addressed artifact entry. `path` (relative to the run dir)
 // hashes a local file; otherwise an explicit content_sha256 is required.
@@ -533,7 +639,7 @@ export async function recordStepTranscript(runDir, stepId, { stdout = "", sessio
       // I3: index the stdout leg now — a later session-leg cap returns early
       // and must not leave the on-disk stdout leg unindexed.
       try {
-        recordArtifact(runDir, { path: `steps/${paths.safeStepId}.stdout.log`, media_type: "text/plain", storage_uri: `git-ref://steps/${paths.safeStepId}.stdout.log`, retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
+        recordArtifact(runDir, { path: `steps/${paths.safeStepId}.stdout.log`, media_type: "text/plain", storage_uri: `git-ref://steps/${paths.safeStepId}.stdout.log`, storage: "git-ref", retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
       } catch {}
     } catch {
       return { ok: true, skipped: true, reason: "stdout-write-failed" };
@@ -604,7 +710,7 @@ export async function recordStepTranscript(runDir, stepId, { stdout = "", sessio
         try {
           if (existsSync(name)) {
             const rel = `steps/${paths.safeStepId}.${name.endsWith(".mem.jsonl") ? "mem.jsonl" : "events.jsonl"}`;
-            recordArtifact(runDir, { path: rel, media_type: media, storage_uri: `git-ref://${rel}`, retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
+            recordArtifact(runDir, { path: rel, media_type: media, storage_uri: `git-ref://${rel}`, storage: "git-ref", retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
           }
         } catch {}
       }
@@ -617,7 +723,7 @@ export async function recordStepTranscript(runDir, stepId, { stdout = "", sessio
       writeFileSync(paths.sessionJsonl, sessionText);
       // Session leg indexed only when non-empty; stdout was indexed at write.
       try {
-        recordArtifact(runDir, { path: `steps/${paths.safeStepId}.session.jsonl`, media_type: "application/jsonl", storage_uri: `git-ref://steps/${paths.safeStepId}.session.jsonl`, retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
+        recordArtifact(runDir, { path: `steps/${paths.safeStepId}.session.jsonl`, media_type: "application/jsonl", storage_uri: `git-ref://steps/${paths.safeStepId}.session.jsonl`, storage: "git-ref", retention_class: "transcript", sensitivity: "redacted", producing_event: "step_completed" });
       } catch {}
 
     } catch {
@@ -662,7 +768,23 @@ export function recordArtifact(runDir, artifact = {}) {
   if (!Number.isInteger(entry.size) || entry.size < 0) {
     throw new Error("artifact size must be a non-negative integer");
   }
+  if (entry.storage !== undefined) {
+    if (!STORAGE_SCHEMES.includes(entry.storage)) {
+      throw new Error(`artifact storage must be one of: ${STORAGE_SCHEMES.join(", ")}`);
+    }
+  }
+  if (entry.truncated !== undefined) {
+    if (typeof entry.truncated !== "boolean") {
+      throw new Error("artifact truncated must be a boolean");
+    }
+  }
+  if (entry.original_size !== undefined) {
+    if (!Number.isInteger(entry.original_size) || entry.original_size < 0) {
+      throw new Error("artifact original_size must be a non-negative integer");
+    }
+  }
   for (const field of ARTIFACT_FIELDS) {
+    if (field === "storage") continue; // storage is optional
     if (typeof entry[field] !== "string" || entry[field].trim() === "") {
       throw new Error(`artifact ${field} is required`);
     }

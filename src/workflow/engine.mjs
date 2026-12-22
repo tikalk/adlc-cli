@@ -28,6 +28,7 @@ import { evaluateCondition } from "./expressions.mjs";
 import { readAgent } from "../utils/init-options.mjs";
 import { Lease } from "./lease.mjs";
 import { syncRunRef } from "./refs.mjs";
+import { captureStepLog } from "./trace.mjs";
 import { initTrace, appendTraceEvent, finalizeTrace } from "./trace.mjs";
 import { currentHeadSha, hasContextGate } from "./gate-context.mjs";
 import {
@@ -1043,6 +1044,14 @@ export class WorkflowEngine {
         error: result.error,
       };
       this.recordResult(context, state, stepId, stepData);
+
+      // G2: capture step log into run ref (ADR-490 amendment 1)
+      const stepLogText = [result.output.stdout, result.output.stderr]
+        .filter(Boolean)
+        .join("\n");
+      if (stepLogText) {
+        captureStepLog(state.runsDir, stepId, stepLogText, process.env);
+      }
 
       await state.appendLog({ event: "step_completed", step_id: stepId, status: result.status });
       if (stepType === "gate" && result.status === StepStatus.COMPLETED && result.output.approved_sha) {
