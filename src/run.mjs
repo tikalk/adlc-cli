@@ -75,16 +75,29 @@ function buildCommandFromProfile(profile, prompt, { model, mode, requireApproval
     /^PASSWORD/i,
     /^TOKEN/i,
   ];
+  // The agent image's own configuration reads these (agentic-container:
+  // docker/opencode.jsonc model provider {env:LITELLM_*}, glab/gh tracker
+  // CLIs) — stripping them cuts the child off from the model and the
+  // tracker (PR #139 review).
+  const AGENT_ENV_KEEP = new Set([
+    "LITELLM_BASE_URL",
+    "LITELLM_API_KEY",
+    "GITLAB_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+  ]);
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
-    const isCredential = CREDENTIAL_PATTERNS.some((re) => re.test(key));
-    if (!isCredential) {
-      env[key] = value;
-    }
+    env[key] = value;
   }
   if (profile.envVars) Object.assign(env, profile.envVars);
   // Strip AFTER the profile merge so neither the parent env nor a profile
-  // can smuggle a token in.
+  // can smuggle a token in — except the vars the agent config needs.
+  for (const key of Object.keys(env)) {
+    if (!AGENT_ENV_KEEP.has(key) && CREDENTIAL_PATTERNS.some((re) => re.test(key))) {
+      delete env[key];
+    }
+  }
   stripSlackEnv(env);
 
   return { cmd: profile.binary, args, env };

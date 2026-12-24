@@ -12,16 +12,6 @@ import { stripSlackEnv } from "../../utils/slack-env.mjs";
 // ../redact.mjs so the refs transport can redact without importing a step.
 export { redactSecrets } from "../redact.mjs";
 
-// SECURITY (GL-364): Escape interpolated template values so they cannot
-// alter shell command structure. A quote or semicolon in a substituted
-// value must remain data, not executable syntax.
-function shellEscape(str) {
-  if (typeof str !== "string") return str;
-  // Use bash $'...' quoting which handles all special chars safely.
-  const safe = str.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-  return `$'${safe}'`;
-}
-
 export class ShellStep extends StepBase {
   static typeKey = "shell";
 
