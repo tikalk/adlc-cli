@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -157,6 +157,76 @@ describe("Hooks: manifest discovery (canonical)", () => {
       const result = removeHooks("codex", dir);
       assert.equal(ex(jj(codexDir, "config.toml")), false, "legacy header-only toml removed");
       assert.equal(result && result.action, "deleted");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ── Layer 5 Task 5: pre_tool_use mode (log-only | enforce) ──────────────
+
+const POLICY_MANIFEST = {
+  hooks: {
+    pre_tool_use: [
+      { skill: "memory-guard", matcher: "write|edit|bash", timeout: 10, mode: "enforce" },
+    ],
+  },
+};
+
+describe("Hooks: pre_tool_use mode (log-only | enforce)", () => {
+  const OC_CONFIG = {
+    canonical_to_native: {
+      pre_tool_use: "tool.execute.before",
+      post_tool_use: "tool.execute.after",
+    },
+    format: "ts-plugin",
+  };
+
+  it("resolveHooks preserves mode on pre_tool_use handlers", () => {
+    const resolved = resolveHooks(POLICY_MANIFEST, OC_CONFIG);
+    const h = resolved.pre_tool_use[0];
+    assert.equal(h.skill, "memory-guard");
+    assert.equal(h.mode, "enforce");
+    assert.equal(h.matcher, "write|edit|bash");
+  });
+
+  it("resolveHooks defaults mode to log-only when unset", () => {
+    const manifest = { hooks: { pre_tool_use: [{ skill: "memory-guard" }] } };
+    const resolved = resolveHooks(manifest, OC_CONFIG);
+    assert.equal(resolved.pre_tool_use[0].mode, "log-only");
+  });
+
+  it("generateOpenCodePlugin emits blocking execute.before for enforce mode", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "adlc-hooks-enforce-"));
+    try {
+      const resolved = resolveHooks(POLICY_MANIFEST, OC_CONFIG);
+      const result = await installHooks("opencode", dir, resolved, null);
+      assert.ok(result.path.includes("adlc-skills-hooks.ts"));
+      const content = readFileSync(join(dir, ".opencode/plugins/adlc-skills-hooks.ts"), "utf-8");
+      // Enforce mode: hook must intercept the tool call — exit/non-zero or
+      // structured deny must block before execution (opencode execute.before
+      // throws to deny).
+      assert.match(content, /execute\.before/);
+      // Enforce mode: hook must intercept the tool call — deny verdicts
+      // throw, blocking before execution.
+      assert.match(content, /memory-guard deny/);
+      assert.match(content, /decision/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("generateOpenCodePlugin stays non-blocking for log-only mode", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "adlc-hooks-logonly-"));
+    try {
+      const manifest = { hooks: { pre_tool_use: [{ skill: "memory-guard", mode: "log-only" }] } };
+      const resolved = resolveHooks(manifest, OC_CONFIG);
+      await installHooks("opencode", dir, resolved, null);
+      const content = readFileSync(join(dir, ".opencode/plugins/adlc-skills-hooks.ts"), "utf-8");
+      assert.match(content, /execute\.before/);
+      // log-only: denial surfaced on stderr, never thrown (non-blocking).
+      assert.match(content, /log-only/);
+      assert.doesNotMatch(content, /memory-guard deny/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
