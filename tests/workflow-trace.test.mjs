@@ -830,6 +830,74 @@ test("empty session leg stays on disk but unindexed (I1 skip-empty)", async () =
   assert.ok(!entries.some((a) => a.path === "steps/s1.session.jsonl"));
 });
 
+test("G1: shell step writes a redacted stdout.log through the real step (ADR-548)", async () => {
+  // Runs the changed shell.mjs code end to end (emitStepTranscript), not
+  // captureStepTranscript directly — a regression in the step wiring must
+  // fail here, and the secret must never reach the file in the clear.
+  const { ShellStep } = await import("../src/workflow/steps/shell.mjs");
+  const { StepContext, StepStatus } = await import("../src/workflow/base.mjs");
+  const dir = tempDir("g1-shell-exec-");
+  const runId = "run-shell-exec";
+  const runDirPath = runDir(dir, runId);
+  mkdirSync(runDirPath, { recursive: true });
+  const secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+  try {
+    const result = await new ShellStep().execute(
+      { id: "compile", run: `node -e "process.stdout.write('token=${secret}')"` },
+      new StepContext({ projectRoot: dir, runId }),
+    );
+    assert.equal(result.status, StepStatus.COMPLETED, result.error ?? "");
+    const logPath = join(runDirPath, "steps", "compile.stdout.log");
+    assert.ok(existsSync(logPath), "shell step wrote steps/<id>.stdout.log");
+    const body = readFileSync(logPath, "utf-8");
+    assert.ok(body.includes("***"), "secret masked in the transcript");
+    assert.ok(!body.includes(secret), "raw secret never lands in the file");
+    const entries = readJson(tracePaths(runDirPath).artifacts).artifacts;
+    assert.ok(entries.some((a) => a.path === "steps/compile.stdout.log"), "indexed in artifacts.json");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("G1: agent step with a stub runner writes the redacted transcript files end to end", async () => {
+  // Through PromptStep → runAgentStep → runTask with a stub profile: covers
+  // the changed agent.mjs wiring (session-id gating, tee, post-step capture)
+  // the way a real step runs, not via direct captureStepTranscript calls.
+  const { RUN_PROFILES } = await import("../src/registry.mjs");
+  RUN_PROFILES["stub-trace-agent"] = {
+    binary: process.execPath,
+    args: ["-e", "process.stdout.write('line-one ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456\\nline-two\\n')"],
+    promptPosition: "none",
+  };
+  const dir = tempDir("g1-agent-exec-");
+  const runId = "run-agent-exec";
+  const runDirPath = runDir(dir, runId);
+  mkdirSync(runDirPath, { recursive: true });
+  const secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+  try {
+    const { PromptStep } = await import("../src/workflow/steps/agent.mjs");
+    const { StepContext, StepStatus } = await import("../src/workflow/base.mjs");
+    const result = await new PromptStep().execute(
+      { id: "s1", prompt: "hello" },
+      new StepContext({ projectRoot: dir, runId, defaultIntegration: "stub-trace-agent" }),
+    );
+    assert.equal(result.status, StepStatus.COMPLETED, result.error ?? "");
+    assert.ok(result.output.stdout.includes("line-two"), "stub output collected");
+    const logPath = join(runDirPath, "steps", "s1.stdout.log");
+    assert.ok(existsSync(logPath), "agent step wrote steps/<id>.stdout.log");
+    const body = readFileSync(logPath, "utf-8");
+    assert.ok(body.includes("***"), "secret masked in the transcript");
+    assert.ok(!body.includes(secret), "raw secret never lands in the file");
+    const entries = readJson(tracePaths(runDirPath).artifacts).artifacts;
+    assert.ok(entries.some((a) => a.path === "steps/s1.stdout.log"), "indexed in artifacts.json");
+    // The stub has no session database — no session leg may be indexed.
+    assert.ok(!entries.some((a) => a.path === "steps/s1.session.jsonl"), "no phantom session leg");
+  } finally {
+    delete RUN_PROFILES["stub-trace-agent"];
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("buildRunCommand never passes opencode --session (adlc-cli 2.17.0 regression)", async () => {
   // opencode's `run --session <id>` continues an EXISTING session; an id it
   // has never seen exits 1 with "Session not found". 2.17.0 passed a minted
@@ -871,6 +939,57 @@ test("G1: shell step does not write session.jsonl even after an agent session", 
   assert.equal(dumpCalls.length, 0, "sessionDump not called when sessionId is null");
   assert.ok(existsSync(join(runDirPath, "steps", "compile.stdout.log")));
   assert.ok(!existsSync(join(runDirPath, "steps", "compile.session.jsonl")), "shell step must not create session.jsonl");
+});
+
+test("G1: dumpAgentSession reads the 1.x store schema (opencode-ai@1.18.16) and still the 2.x one", async (t) => {
+  const { dumpAgentSession } = await import("../src/workflow/trace.mjs");
+  // Probe sqlite3 availability; skip on platforms without it (Windows CI).
+  try {
+    execFileSync("sqlite3", [":memory:", "SELECT 1"], { encoding: "utf-8" });
+  } catch {
+    t.skip("sqlite3 not available on this platform");
+    return;
+  }
+  // 1.x store (the factory image pins opencode-ai@1.18.16): session/message/
+  // part tables, role inside message.data, assistant text in part.data.
+  const db1x = join(tmpdir(), `test-opencode-1x-${Date.now()}.db`);
+  const root = "/fake/project";
+  const nowMs = Date.now();
+  execFileSync("sqlite3", [db1x, `CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+INSERT INTO session VALUES ('sess-1x', '${root.replace(/'/g, "''")}', ${nowMs});
+INSERT INTO message VALUES ('m1', 'sess-1x', '{"id":"m1","role":"user"}', ${nowMs});
+INSERT INTO message VALUES ('m2', 'sess-1x', '{"id":"m2","role":"assistant"}', ${nowMs});
+INSERT INTO part VALUES ('p1', 'm2', 'sess-1x', '{"type":"text","text":"hello from 1.x"}', ${nowMs});
+INSERT INTO part VALUES ('p2', 'm1', 'sess-1x', '{"type":"text","text":"user question"}', ${nowMs});`]);
+  // 2.x store: session_v2 + session_message with a type column and seq.
+  const db2x = join(tmpdir(), `test-opencode-2x-${Date.now()}.db`);
+  execFileSync("sqlite3", [db2x, `CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE session_message (session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL);
+INSERT INTO session_v2 VALUES ('sess-2x', '${root.replace(/'/g, "''")}', ${nowMs});
+INSERT INTO session_message VALUES ('sess-2x', 'assistant', 1, '{"type":"assistant","content":[{"type":"text","text":"hello from 2.x"}]}');`]);
+  try {
+    assert.deepEqual(
+      await dumpAgentSession("sess-1x", { dbPath: db1x }),
+      [{ text: "hello from 1.x" }],
+      "1.x store: assistant part text only, user part excluded",
+    );
+    assert.deepEqual(
+      await dumpAgentSession(null, { dbPath: db1x, projectRoot: root }),
+      [{ text: "hello from 1.x" }],
+      "1.x store: directory fallback resolves the session table",
+    );
+    assert.deepEqual(
+      await dumpAgentSession("sess-2x", { dbPath: db2x }),
+      [{ text: "hello from 2.x" }],
+      "2.x store unchanged",
+    );
+  } finally {
+    for (const db of [db1x, db2x]) {
+      try { rmSync(db); } catch {}
+    }
+  }
 });
 
 test("G1: captureStepTranscript uses captured session id when provided", async () => {
