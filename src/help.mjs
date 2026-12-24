@@ -62,7 +62,7 @@ export function printCliHelp() {
       ...pairs([
         ["skills add <source> -a <agent>", "Install skills + generate commands + wire hooks (never changes the workspace primary agent)"],
         ["skills update [-a <agent>]", "Regenerate commands from installed skills"],
-        ["skills remove [-a <agent>]", "Remove generated commands + hook configs"],
+        ["skills remove [-a <agent>]", "Remove skills, generated commands + hook configs"],
         ["skills status [-a <agent>]", "Report installed commands/hooks state"],
         ["team setup <source> -a <agent>", "Install skills + configure team-ai-directives"],
         ["team update", "Git pull + skills update + confidence update"],
@@ -154,7 +154,7 @@ export function printSkillsHelp() {
       ...pairs([
         ["add <source>", "Install skills via npx skills + generate commands + hooks"],
         ["update [--pull]", "Re-generate commands from currently-installed skills"],
-        ["remove", "Remove generated commands + hook configs"],
+        ["remove", "Remove skills, generated commands + hook configs"],
         ["(no subcommand)", "Show what's installed per agent"],
         ["help", "Show this help"],
       ]),
@@ -357,7 +357,7 @@ export function printHelp() {
       ...pairs([
         ["add <source>", "Install skills via npx skills + generate commands + hooks"],
         ["upgrade [--pull]", "Re-generate commands from currently-installed skills"],
-        ["remove", "Remove generated commands + hook configs"],
+        ["remove", "Remove skills, generated commands + hook configs"],
         ["status", "Show what's installed per agent"],
         ["agents", "List supported agents"],
       ]),
