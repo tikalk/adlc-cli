@@ -870,9 +870,26 @@ test("G2: truncateLog keeps head and tail lines with a marker", () => {
   assert.equal(r2.truncated, true);
   assert.ok(r2.text.includes("---"));
   assert.ok(r2.text.includes("bytes total"));
-  assert.ok(r2.text.includes("lines omitted"));
   assert.ok(r2.text.startsWith("line 0:"));
   assert.ok(r2.text.includes("line 999:"));
+  assert.ok(Buffer.byteLength(r2.text, "utf-8") <= maxBytes, "result stays within the byte cap");
+});
+
+test("G2: truncateLog cuts on UTF-8 boundaries for non-ASCII output", () => {
+  // Review finding PR#143 (oferk1): string.slice uses UTF-16 code units,
+  // byte offsets — multi-byte output lost its tail and broke the cap.
+  const head = "h".repeat(300);
+  const mid = "é".repeat(1000); // 2 bytes per char
+  const tail = "t".repeat(300);
+  const text = head + mid + tail;
+  const r = truncateLog(text, 500);
+  assert.equal(r.truncated, true);
+  assert.equal(r.originalSize, Buffer.byteLength(text, "utf-8"));
+  assert.ok(Buffer.byteLength(r.text, "utf-8") <= 500, "byte cap holds for multi-byte text");
+  assert.ok(r.text.startsWith(head.slice(0, 150)), "head kept");
+  assert.ok(r.text.endsWith("ttt"), "tail kept");
+  // Decode must not produce replacement chars (boundary split mid-codepoint)
+  assert.ok(!r.text.includes("\uFFFD"), "no replacement characters from split codepoints");
 });
 
 test("G2: captureStepLog redacts secrets and indexes in artifacts.json", () => {

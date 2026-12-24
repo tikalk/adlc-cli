@@ -418,7 +418,9 @@ export function stepLogMaxBytes() {
  */
 export function truncateLog(text, maxBytes) {
   const encoder = new TextEncoder();
-  const originalSize = encoder.encode(text).length;
+  const decoder = new TextDecoder();
+  const bytes = encoder.encode(text);
+  const originalSize = bytes.length;
   if (originalSize <= maxBytes) {
     return { text, truncated: false, originalSize };
   }
@@ -428,13 +430,16 @@ export function truncateLog(text, maxBytes) {
   const headBytes = Math.floor(available / 2);
   const tailBytes = available - headBytes;
 
-  const bytes = encoder.encode(text);
+  // Byte-based head/tail with UTF-8 boundary alignment: cut the byte
+  // array, not the string — string indexes are UTF-16 code units and
+  // diverge from byte offsets for any non-ASCII output.
   let headEnd = 0;
   let headCount = 0;
   while (headEnd < bytes.length && headCount < headBytes) {
     if ((bytes[headEnd] & 0xC0) !== 0x80) headCount++;
     headEnd++;
   }
+  while (headEnd > 0 && (bytes[headEnd] & 0xC0) === 0x80) headEnd--; // back to boundary
 
   let tailStart = bytes.length;
   let tailCount = 0;
@@ -442,11 +447,11 @@ export function truncateLog(text, maxBytes) {
     tailStart--;
     if ((bytes[tailStart] & 0xC0) !== 0x80) tailCount++;
   }
+  while (tailStart < bytes.length && (bytes[tailStart] & 0xC0) === 0x80) tailStart++; // fwd to boundary
 
-  const headText = text.slice(0, headEnd);
-  const tailText = text.slice(tailStart);
-  const omittedLines = text.slice(headEnd, tailStart).split("\n").length - 1;
-  const marker = "\n--- " + originalSize + " bytes total, " + omittedLines + " lines omitted ---\n";
+  const headText = decoder.decode(bytes.subarray(0, headEnd));
+  const tailText = decoder.decode(bytes.subarray(tailStart));
+  const marker = "\n--- " + originalSize + " bytes total, " + originalSize + " bytes omitted (middle) ---\n";
 
   return {
     text: headText + marker + tailText,
