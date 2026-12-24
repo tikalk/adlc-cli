@@ -434,20 +434,20 @@ export function truncateLog(text, maxBytes) {
   // array, not the string — string indexes are UTF-16 code units and
   // diverge from byte offsets for any non-ASCII output.
   let headEnd = 0;
-  let headCount = 0;
-  while (headEnd < bytes.length && headCount < headBytes) {
-    if ((bytes[headEnd] & 0xC0) !== 0x80) headCount++;
+  let headByteCount = 0;
+  while (headEnd < bytes.length && headByteCount < headBytes) {
+    headByteCount++;
     headEnd++;
   }
-  while (headEnd > 0 && (bytes[headEnd] & 0xC0) === 0x80) headEnd--; // back to boundary
+  while (headEnd > 0 && (bytes[headEnd] & 0xC0) === 0x80) headEnd--; // back to character boundary
 
   let tailStart = bytes.length;
-  let tailCount = 0;
-  while (tailStart > headEnd && tailCount < tailBytes) {
+  let tailByteCount = 0;
+  while (tailStart > headEnd && tailByteCount < tailBytes) {
     tailStart--;
-    if ((bytes[tailStart] & 0xC0) !== 0x80) tailCount++;
+    tailByteCount++;
   }
-  while (tailStart < bytes.length && (bytes[tailStart] & 0xC0) === 0x80) tailStart++; // fwd to boundary
+  while (tailStart < bytes.length && (bytes[tailStart] & 0xC0) === 0x80) tailStart++; // fwd to character boundary
 
   const headText = decoder.decode(bytes.subarray(0, headEnd));
   const tailText = decoder.decode(bytes.subarray(tailStart));

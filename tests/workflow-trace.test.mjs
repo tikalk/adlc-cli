@@ -886,10 +886,17 @@ test("G2: truncateLog cuts on UTF-8 boundaries for non-ASCII output", () => {
   assert.equal(r.truncated, true);
   assert.equal(r.originalSize, Buffer.byteLength(text, "utf-8"));
   assert.ok(Buffer.byteLength(r.text, "utf-8") <= 500, "byte cap holds for multi-byte text");
-  assert.ok(r.text.startsWith(head.slice(0, 150)), "head kept");
+  assert.ok(r.text.startsWith(head.slice(0, 100)), "head kept");
   assert.ok(r.text.endsWith("ttt"), "tail kept");
   // Decode must not produce replacement chars (boundary split mid-codepoint)
   assert.ok(!r.text.includes("\uFFFD"), "no replacement characters from split codepoints");
+
+  // Pure multi-byte / emoji log test to strictly enforce cap
+  const emojiText = "🔥".repeat(1000); // 4 bytes per emoji
+  const rEmoji = truncateLog(emojiText, 500);
+  assert.equal(rEmoji.truncated, true);
+  assert.ok(Buffer.byteLength(rEmoji.text, "utf-8") <= 500, "byte cap holds for 4-byte emoji text");
+  assert.ok(!rEmoji.text.includes("\uFFFD"), "no replacement characters in truncated emoji text");
 });
 
 test("G2: captureStepLog redacts secrets and indexes in artifacts.json", () => {
