@@ -9,6 +9,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { err } from "../ui/index.mjs";
 import { redactSecrets } from "./redact.mjs";
+import { stepLogMaxBytes, truncateLog } from "./trace.mjs";
 
 // Machine-local run-dir files never cross machines (ADR-477):
 //   lease.json  — liveness claim with hostname/pid/heartbeat
@@ -19,6 +20,11 @@ const EXCLUDED_RUN_FILES = new Set(["lease.json", ".push-ts"]);
 // stamp lives inside the run dir and is excluded from the pushed tree.
 const PUSH_STAMP = ".push-ts";
 const DEFAULT_PUSH_INTERVAL = 60;
+
+// Exit code for `workflow ref push` when the run dir does not exist —
+// distinct from generic failure so a miswired template is visible (the
+// step's continueOn swallows push failures, never this one).
+export const REF_PUSH_NO_RUN_DIR = 3;
 
 // ADR-490 retention is decided only at finalize. While the run is still
 // executing (state.json status "running") its event stream must not reach
@@ -265,6 +271,97 @@ export function syncRunRef(projectRoot, runId, runDir, { remote = "origin", minI
 // still lands on the remote, but a secret-valued input is masked first.
 
 const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+// pushRunRefMerged (#388, G3): the review lane's push path. Like syncRunRef
+// it stages a copy, redacts and caps step logs, hashes the tree and
+// force-pushes refs/factory-runs/<runId> — but it first fetches the remote
+// ref and union-merges per path: parent and self-heal child share one
+// run_id from disjoint pods, so a whole-tree push would wipe the other
+// instance's logs. Remote-only paths survive; a path present in both keeps
+// the pushing pod's version (fresh content from the live pod). The merge
+// lives here, not in pushRunRef: mission runs keep today's whole-tree
+// semantics. Fail-soft like syncRunRef (push failure never throws), but
+// throws REF_PUSH_NO_RUN_DIR's condition as a distinct error the caller
+// maps to a visible exit code.
+export function pushRunRefMerged(projectRoot, runId, runDir, { remote = "origin", maxLogBytes = null } = {}) {
+  if (!existsSync(runDir)) {
+    const e = new Error(`run dir not found: ${runDir}`);
+    e.code = "REF_PUSH_NO_RUN_DIR";
+    throw e;
+  }
+  if (!RUN_ID_RE.test(runId)) {
+    const e = new Error(`invalid run id: ${runId}`);
+    e.code = "REF_PUSH_NO_RUN_DIR";
+    throw e;
+  }
+  const staged = stageRunDir(runDir);
+  if (staged === null) return true; // fail-closed, fail-soft (same as syncRunRef)
+  try {
+    // Cap every step log at push time (script steps write via shell
+    // redirection, so no engine-side captureStepLog ran for them) — same
+    // cap, head/tail marker and index fields as G2 capture (#387).
+    if (maxLogBytes === null) maxLogBytes = stepLogMaxBytes();
+    const stepsDir = join(staged.dir, "steps");
+    if (existsSync(stepsDir)) {
+      for (const name of readdirSync(stepsDir)) {
+        if (!name.endsWith(".log")) continue;
+        const abs = join(stepsDir, name);
+        if (lstatSync(abs).isSymbolicLink()) continue;
+        const raw = readFileSync(abs, "utf-8");
+        const { text, truncated } = truncateLog(raw, maxLogBytes);
+        if (truncated) writeFileSync(abs, text, "utf-8");
+      }
+    }
+    try {
+      redactRunDir(staged.dir);
+    } catch (exc) {
+      err(`[workflow] run-ref redaction failed for ${runId}; push skipped: ${exc?.message ?? exc}`);
+      return true;
+    }
+    // Fetch the remote's current ref and merge its tree into the staged
+    // copy: remote-only paths are copied in, then the whole (merged) tree
+    // is hashed and force-pushed. A fetch failure falls back to a local
+    // whole-tree push — the ref may then lose the other pod's files, but
+    // the push itself still lands this pod's logs (fail-soft).
+    const ref = `refs/factory-runs/${runId}`;
+    const fetch = spawnSync("git", ["fetch", "--quiet", remote, `+${ref}:${ref}`], {
+      cwd: projectRoot, encoding: "utf-8", timeout: 30_000,
+    });
+    if (fetch.status === 0) {
+      // List the remote tree's (mode, type, sha, path) entries and copy the
+      // files this pod does not have into the staged dir.
+      const ls = spawnSync("git", ["ls-tree", "-r", ref], { cwd: projectRoot, encoding: "utf-8", maxBuffer: 16 * 1024 * 1024 });
+      if (ls.status === 0 && ls.stdout) {
+        for (const line of ls.stdout.split("\n")) {
+          if (!line.trim()) continue;
+          const m = line.match(/^(\d{6})\s+(\w+)\s+([0-9a-f]{40})\t(.+)$/);
+          if (!m) continue;
+          const [, mode, type, sha, path] = m;
+          if (type !== "blob") continue;
+          const dst = join(staged.dir, path);
+          if (existsSync(dst)) continue; // collision: local wins
+          mkdirSync(dirname(dst), { recursive: true });
+          const cat = spawnSync("git", ["cat-file", "blob", sha], { cwd: projectRoot, encoding: "buffer", maxBuffer: 16 * 1024 * 1024 });
+          if (cat.status !== 0) continue; // unreadable remote entry: skip, fail-soft
+          writeFileSync(dst, cat.stdout);
+        }
+      }
+    }
+    if (!pushRunRef(projectRoot, runId, staged.dir)) return true;
+    const pushed = spawnSync("git", ["push", "--quiet", "--force", remote, `+${ref}:${ref}`], {
+      cwd: projectRoot, encoding: "utf-8", timeout: 30_000,
+    });
+    if (pushed.error || pushed.status !== 0) {
+      const detail = pushed.error ? pushed.error.message : String(pushed.stderr ?? "").trim();
+      err(`[workflow] run-ref remote sync skipped: ${detail}`);
+    }
+    return true;
+  } finally {
+    staged.cleanup();
+  }
+}
+
+// Park and restore (ADR-391-amendment-3 §2–3): a run paused at a gate past
 
 export function parkRun(projectRoot, runId, { handleFile, remote = "origin" } = {}) {
   const runDir = runDirFor(projectRoot, runId);
