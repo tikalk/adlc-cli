@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Codex session-start hooks reach the session** (#144, adlc-workspace#305) — the hook command now finds the dispatcher from the git root, so hooks work when Codex starts in a subdirectory (Codex runs hooks in the session cwd and gives no project-dir variable). Codex also runs a project hook only after the project and the hook are trusted; `codex exec` skips untrusted hooks without a word. `skills add -a codex` now prints that step: run `codex` once and choose "Trust all and continue".
+- **Hooks are wired only for installed skills** (#144) — `.hooks.json` lists hooks for every skill in the source. `add`, `update` and `remove --skill` now wire only handlers whose skill is installed, drop events left with none, and strip hooks a previous install left for skills that are gone.
+- **No Codex commands in the global `~/.codex/prompts`** (#144) — Codex reads prompts only from that global folder, so a project install leaked commands into every project. Codex skills are native commands, so no command files are written. `remove` still cleans generated files a pre-#144 install left there; files you wrote stay.
+- **`skills remove` undoes the whole install** (#144) — it now removes the skill files too, through `npx skills remove` (honors `--skill`), then deletes skill folders and `skills-lock.json` entries the `skills@1.5.18` pin leaves behind, and removes folders left empty. With `--skill`, hooks are re-wired for the skills that remain, and the dispatcher and `.hooks.json` stay.
+
 ## [2.17.1] - 2026-12-21
 
 ### Fixed

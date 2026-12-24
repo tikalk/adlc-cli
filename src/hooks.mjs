@@ -259,18 +259,25 @@ function manifestHooks(manifest) {
   return null;
 }
 
-export function resolveHooks(manifest, agentConfig) {
+// `allowedSkills` (optional iterable of skill names): only handlers owned by
+// an installed skill are wired — a manifest lists hooks for every skill in
+// the source, not just the ones this project installed (adlc-cli#144).
+export function resolveHooks(manifest, agentConfig, allowedSkills = null) {
   const hooks = manifestHooks(manifest);
   if (!hooks) return {};
   if (!agentConfig) return {};
+  const allowed = allowedSkills ? new Set(allowedSkills) : null;
 
   const resolved = {};
   for (const [canonicalEvent, handlers] of Object.entries(hooks)) {
     const nativeEvent = agentConfig.canonical_to_native[canonicalEvent];
     if (!nativeEvent) continue; // agent doesn't support this event (null = skip)
 
-    const handlerList = Array.isArray(handlers) ? handlers : [handlers];
-    resolved[canonicalEvent] = handlerList.filter((h) => h && h.skill).map((h) => ({
+    const handlerList = (Array.isArray(handlers) ? handlers : [handlers]).filter(
+      (h) => h && h.skill && (!allowed || allowed.has(h.skill)),
+    );
+    if (handlerList.length === 0) continue; // no installed owner — drop the event
+    resolved[canonicalEvent] = handlerList.map((h) => ({
       skill: h.skill,
       description: h.description || "",
       timeout: h.timeout || 60,
@@ -828,9 +835,12 @@ function buildDispatcherCommand(event, handler, skillsDir, agentKey) {
     const projDir = "${CLAUDE_PROJECT_DIR}";
     return 'node "' + projDir + "/" + DISPATCHER_REL + '" ' + event + " " + handler.skill + " " + skillsDir + " " + timeout + envelopeArg;
   }
-  // Codex: use absolute path relative to project root via $(pwd).
+  // Codex runs hooks in the session cwd (a subdirectory when launched there)
+  // and exposes no project-dir variable — resolve the git root, which is also
+  // where Codex finds .codex/config.toml (adlc-cli#144).
   if (agentKey === "codex") {
-    return `node ${DISPATCHER_REL} ${event} ${handler.skill} ${skillsDir} ${timeout}${envelopeArg}`;
+    const root = '"$(git rev-parse --show-toplevel 2>/dev/null || pwd)"';
+    return `node ${root}/${DISPATCHER_REL} ${event} ${handler.skill} ${skillsDir} ${timeout}${envelopeArg}`;
   }
   // Cursor / generic: relative path.
   return `node ${DISPATCHER_REL} ${event} ${handler.skill} ${skillsDir} ${timeout}${envelopeArg}`;
