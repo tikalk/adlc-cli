@@ -7,7 +7,7 @@ import { getRunProfile, RUN_PROFILES } from "../src/registry.mjs";
 test("opencode run profile matches the container contract", () => {
   const p = getRunProfile("opencode");
   assert.equal(p.binary, "opencode");
-  assert.deepEqual(p.args, ["run", "--format", "json", "--dangerously-skip-permissions"]);
+  assert.deepEqual(p.args, ["run", "--format", "json"]);
   assert.equal(p.promptPosition, "arg");
   assert.equal(p.outputFormat, "json");
   assert.equal(p.permissionMode, "auto");

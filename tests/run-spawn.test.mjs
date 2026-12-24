@@ -11,7 +11,7 @@ import { buildRunCommand, runTask } from "../src/run.mjs";
 test("buildRunCommand: opencode basic", () => {
   const { cmd, args } = buildRunCommand("opencode", "do x");
   assert.equal(cmd, "opencode");
-  assert.deepEqual(args, ["run", "--format", "json", "--dangerously-skip-permissions", "do x"]);
+  assert.deepEqual(args, ["run", "--format", "json", "do x"]);
 });
 
 test("buildRunCommand: opencode with model", () => {
@@ -134,5 +134,40 @@ test("288: child env strips Slack vars even when parent has them", () => {
   } finally {
     delete process.env.SLACK_BOT_TOKEN;
     delete process.env.SLACK_TEAM_ID;
+  }
+});
+
+test("GL-364: agent child keeps the env vars the image config reads, strips the rest", async () => {
+  // agentic-container reads LITELLM_* (opencode.jsonc model provider) and
+  // GITLAB_TOKEN/GH_TOKEN (glab/gh tracker CLIs) — stripping those broke
+  // every factory agent step (PR #139 review). Other credentials still go.
+  process.env.LITELLM_API_KEY = "llm-key-test";
+  process.env.LITELLM_BASE_URL = "http://gateway:4000";
+  process.env.GITLAB_TOKEN = "glpat-test";
+  process.env.GH_TOKEN = "gh-token-test";
+  process.env.AWS_SECRET_ACCESS_KEY = "aws-test";
+  process.env.AZURE_STORAGE_KEY = "azure-test";
+  try {
+    const seen = [];
+    const prober = {
+      binary: process.execPath,
+      args: ["-e", "console.log(JSON.stringify({llm:process.env.LITELLM_API_KEY,base:process.env.LITELLM_BASE_URL,gl:process.env.GITLAB_TOKEN,gh:process.env.GH_TOKEN,aws:process.env.AWS_SECRET_ACCESS_KEY,az:process.env.AZURE_STORAGE_KEY}))"],
+      promptPosition: "none",
+    };
+    const { promise } = runTask({ profile: prober, prompt: "x", onLine: (l) => seen.push(l) });
+    await promise;
+    const line = seen.find((l) => l.startsWith('{"llm"'));
+    assert.ok(line, "expected the env probe line");
+    const got = JSON.parse(line);
+    assert.equal(got.llm, "llm-key-test", "agent config reads LITELLM_API_KEY — must survive");
+    assert.equal(got.base, "http://gateway:4000", "agent config reads LITELLM_BASE_URL — must survive");
+    assert.equal(got.gl, "glpat-test", "tracker skills read GITLAB_TOKEN — must survive");
+    assert.equal(got.gh, "gh-token-test", "gh CLI reads GH_TOKEN — must survive");
+    assert.equal(got.aws, undefined, "AWS secret must not reach the child");
+    assert.equal(got.az, undefined, "Azure secret must not reach the child");
+  } finally {
+    for (const k of ["LITELLM_API_KEY", "LITELLM_BASE_URL", "GITLAB_TOKEN", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "AZURE_STORAGE_KEY"]) {
+      delete process.env[k];
+    }
   }
 });

@@ -370,7 +370,7 @@ export function resolveNpxAgent(agent) {
 export const RUN_PROFILES = {
   opencode: {
     binary: "opencode",
-    args: ["run", "--format", "json", "--dangerously-skip-permissions"],
+    args: ["run", "--format", "json"],
     promptPosition: "arg",
     outputFormat: "json",
     permissionMode: "auto",
