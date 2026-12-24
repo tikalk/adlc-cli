@@ -25,7 +25,7 @@ import {
   stateFail,
   stateShow,
 } from "../workflow/state.mjs";
-import { parkRun, restoreRun } from "../workflow/refs.mjs";
+import { parkRun, restoreRun, pushRunRefMerged, REF_PUSH_NO_RUN_DIR } from "../workflow/refs.mjs";
 import { buildBoardIndex } from "../workflow/board.mjs";
 import { printWorkflowHelp } from "../help.mjs";
 import { classifyWorkflowError, classifyWorkflowStatus } from "../exit-codes.mjs";
@@ -75,6 +75,8 @@ export async function cmdWorkflow(args, flags, rawArgv) {
       return cmdWorkflowPark(rest, rawArgv);
     case "restore":
       return cmdWorkflowRestore(rest, rawArgv);
+    case "ref":
+      return cmdWorkflowRef(rest, rawArgv);
     case "board":
       return cmdWorkflowBoard(rest, rawArgv);
     case "search":
@@ -332,6 +334,45 @@ async function cmdWorkflowResume(rest, rawArgv) {
     return classifyWorkflowError(exc).exitCode;
   } finally {
     removeHandlers();
+  }
+}
+
+// ── ref push (#388, G3): the review lane's run-ref push ────────────────────
+
+// Push a run dir (the review agent's or script steps' own log dir) as
+// refs/factory-runs/<run_id> with union-merge semantics. Fail-soft by
+// contract: a push failure warns and exits 0 — a failed ref push never
+// changes the run's outcome. A missing run dir exits REF_PUSH_NO_RUN_DIR:
+// that is a miswired template, which must stay visible.
+function cmdWorkflowRef(rest, rawArgv) {
+  const sub = rest[0];
+  if (sub !== "push") {
+    err("Usage: adlc-cli workflow ref push <run_id> [--remote <name>] [--dir <path>]");
+    return 1;
+  }
+  const runId = rest[1] ?? firstPositional(rest.slice(1), rawArgv);
+  const remote = extractFlagValue(rawArgv, "remote") ?? "origin";
+  const dirFlag = extractFlagValue(rawArgv, "dir");
+  if (!runId) {
+    err("Usage: adlc-cli workflow ref push <run_id> [--remote <name>] [--dir <path>]");
+    return 1;
+  }
+  const projectRoot = process.cwd();
+  const runDir = dirFlag
+    ? (dirFlag.startsWith("/") ? dirFlag : join(projectRoot, dirFlag))
+    : join(projectRoot, ".adlc", "workflows", "runs", runId);
+  try {
+    pushRunRefMerged(projectRoot, runId, runDir, { remote });
+    out(`ref pushed ${runId} → ${remote}:refs/factory-runs/${runId}`);
+    return 0;
+  } catch (exc) {
+    if (exc?.code === "REF_PUSH_NO_RUN_DIR") {
+      err(`ref push: ${exc.message}`);
+      return REF_PUSH_NO_RUN_DIR;
+    }
+    // Unexpected internal error: fail-soft like every other ref push.
+    err(`[workflow] ref push skipped: ${exc?.message ?? exc}`);
+    return 0;
   }
 }
 
