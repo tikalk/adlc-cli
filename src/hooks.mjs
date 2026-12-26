@@ -275,6 +275,10 @@ export function resolveHooks(manifest, agentConfig) {
       description: h.description || "",
       timeout: h.timeout || 60,
       matcher: h.matcher || null,
+      // pre_tool_use blocking semantics (Layer 5): "log-only" (default) only
+      // records verdicts; "enforce" blocks the tool call on deny. Any other
+      // value falls back to log-only (fail-open rollout default).
+      mode: h.mode === "enforce" ? "enforce" : "log-only",
       nativeEvent,
     }));
   }
@@ -351,6 +355,23 @@ function runEvent(command: string, event: string, timeoutSec: number, payload: s
     return result
   } catch (e) {
     throw new Error("adlc event " + command + " (" + event + ") failed: " + (e as Error).message)
+  }
+}
+
+// Serialize a pre_tool_use tool call for the dispatcher stdin (Layer 5):
+// {"tool":..., "path":..., "command":..., "attended":<ADLC_RUN_ID absent>}.
+function _callJson(_input: any): string {
+  try {
+    const args = _input?.tool?.arguments ?? _input?.arguments ?? {}
+    const tool = _input?.tool ?? _input?.toolName ?? "unknown"
+    return JSON.stringify({
+      tool,
+      path: args.filePath ?? args.path ?? "",
+      command: args.command ?? "",
+      attended: !process.env.ADLC_RUN_ID,
+    })
+  } catch {
+    return "{}"
   }
 }
 
@@ -699,12 +720,29 @@ function buildOpenCodeHooks(resolvedEvents, skillsDir, agentConfig) {
       }`);
       } else {
         // Generic fallback for tool.execute.before/after etc.
+        // Enforce mode (Layer 5): a deny verdict must BLOCK the tool call —
+        // opencode execute.before denies by throwing. Log-only stays
+        // fail-open: verdict is surfaced on stderr, never thrown.
+        const isEnforce = h.mode === "enforce";
+        const blockBlock = isEnforce
+          ? `        const _verdict = ctx && ctx.trim() ? ctx : ""
+        const _m = _verdict.match(/"decision"\\s*:\\s*"(\\w+)"/)
+        if (_m && _m[1] === "deny") {
+          let _reason = "", _record = ""
+          try { const _v = JSON.parse(_verdict); _reason = _v.reason || ""; _record = _v.record || "" } catch {}
+          throw new Error("memory-guard deny" + (_record ? \` [\${_record}]\` : "") + (_reason ? \`: \${_reason}\` : ""))
+        }`
+          : `        if (ctx && ctx.includes('"decision":"deny"')) {
+          console.error("adlc policy denial (log-only):", ctx)
+        }`;
         entries.push(`    "${nativeEvent}": async (_input, output) => {
       try {
-        const ctx = runEvent(${JSON.stringify(h.skill)}, ${JSON.stringify(canonicalEvent)}, ${h.timeout})
+        const ctx = runEvent(${JSON.stringify(h.skill)}, ${JSON.stringify(canonicalEvent)}, ${h.timeout}, _callJson(_input))
+${blockBlock}
         if (ctx && output.system) output.system.push(ctx)
       } catch (e) {
         console.error(${JSON.stringify(`adlc ${nativeEvent} hook failed:`)}, (e as Error).message)
+${isEnforce ? `        if ((e as Error).message.startsWith("memory-guard deny")) throw e` : ""}
       }
     }`);
       }
