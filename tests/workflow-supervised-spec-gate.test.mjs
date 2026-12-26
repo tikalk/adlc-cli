@@ -124,6 +124,7 @@ test("factory-supervised passes workflow + headless gate validation and wires ga
     "gate-spec",
     "run-branch-execute",
     "execute",
+    "settle",
   ]);
   const gate = def.steps.find((s) => s.id === "gate-spec");
   assert.equal(
