@@ -69,7 +69,13 @@ export const AGENTS = {
     npx_agent: "codex",
     skills_dir: ".agents/skills",
     global_skills_dir: "~/.codex/skills",
-    commands_dir: "~/.codex/prompts",
+    // Codex reads custom prompts only from the global ~/.codex/prompts, so a
+    // project install leaked commands across projects (adlc-cli#144). Skills
+    // are native Codex commands — no command files are generated.
+    commands_dir: null,
+    native_skill_commands: true,
+    // Cleaned (generated files only) on remove, for installs made before #144.
+    legacy_commands_dir: "~/.codex/prompts",
     commands_ext: ".md",
     args_placeholder: "$ARGUMENTS",
     format: "markdown",
@@ -622,6 +628,10 @@ export const HOOK_AGENTS = {
   codex: {
     config_file: ".codex/config.toml",
     format: "toml",
+    // Codex runs project hooks only after the project and each hook are
+    // trusted; `codex exec` silently skips untrusted hooks (adlc-cli#144).
+    trust_note:
+      "Codex: run `codex` here once, trust the project, then choose 'Trust all and continue' at the hook review — untrusted hooks never run",
     canonical_to_native: {
       session_start: "SessionStart",
       session_compact: null, // no native compaction surface yet

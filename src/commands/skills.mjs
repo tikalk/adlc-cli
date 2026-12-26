@@ -2,7 +2,7 @@
 // These share imports and operate on the skill installation state.
 
 import { writeFileSync, readFileSync, mkdirSync, existsSync, rmSync, copyFileSync, readdirSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve, dirname } from "node:path";
 import { AGENTS, resolveNpxAgent, getAgent, getHookAgentConfig } from "../registry.mjs";
 import { findInstalledSkills, detectAdlc, expandTilde } from "../source.mjs";
 import { spawnNpxSync, resolveSkillsPackageSpec } from "../utils/spawn.mjs";
@@ -166,60 +166,64 @@ export async function cmdAdd(args, flags) {
 
     const commandsDir = agent.commands_dir;
     if (!commandsDir) {
-      item(`No commands directory for ${agentKey} — use --commands-dir`, {
-        glyph: sym.info,
-        color: "yellow",
-      });
-      continue;
+      // No command files for this agent — hooks below still install.
+      item(
+        agent.native_skill_commands
+          ? `No command files for ${agentKey} — skills run as native commands`
+          : `No commands directory for ${agentKey} — use --commands-dir`,
+        { glyph: sym.info, color: agent.native_skill_commands ? "gray" : "yellow" },
+      );
     }
 
-    const absCommandsDir = resolve(projectRoot, expandTilde(commandsDir));
-    mkdirSync(absCommandsDir, { recursive: true });
+    if (commandsDir) {
+      const absCommandsDir = resolve(projectRoot, expandTilde(commandsDir));
+      mkdirSync(absCommandsDir, { recursive: true });
 
-    let generated = 0;
-    let referenceSkipped = 0;
-    let unsafeSkipped = 0;
-    for (const skill of filtered) {
-      if (isReferenceOnly(skill)) {
-        referenceSkipped++;
-        continue;
+      let generated = 0;
+      let referenceSkipped = 0;
+      let unsafeSkipped = 0;
+      for (const skill of filtered) {
+        if (isReferenceOnly(skill)) {
+          referenceSkipped++;
+          continue;
+        }
+        let filename;
+        let filepath;
+        try {
+          assertSafeSkillName(skill.name, prefix);
+          filename = commandFilename(skill, agent, { prefix });
+          filepath = resolveCommandPath(absCommandsDir, filename);
+        } catch (e) {
+          unsafeSkipped++;
+          item(`Skipped unsafe skill name "${skill.name}" (${e.message})`, { glyph: sym.failure, color: "red" });
+          continue;
+        }
+        const content = generateCommand(skill, agent, { mode, prefix, source });
+        writeFileSync(filepath, content, "utf-8");
+        generated++;
       }
-      let filename;
-      let filepath;
-      try {
-        assertSafeSkillName(skill.name, prefix);
-        filename = commandFilename(skill, agent, { prefix });
-        filepath = resolveCommandPath(absCommandsDir, filename);
-      } catch (e) {
-        unsafeSkipped++;
-        item(`Skipped unsafe skill name "${skill.name}" (${e.message})`, { glyph: sym.failure, color: "red" });
-        continue;
+      item(`Generated ${generated} command file(s) in ${commandsDir}`, {
+        glyph: sym.success,
+        color: "green",
+      });
+      if (unsafeSkipped > 0) {
+        item(`Skipped ${unsafeSkipped} unsafe skill name(s) (possible path traversal — nothing written)`, {
+          glyph: sym.failure,
+          color: "red",
+        });
       }
-      const content = generateCommand(skill, agent, { mode, prefix, source });
-      writeFileSync(filepath, content, "utf-8");
-      generated++;
-    }
-    item(`Generated ${generated} command file(s) in ${commandsDir}`, {
-      glyph: sym.success,
-      color: "green",
-    });
-    if (unsafeSkipped > 0) {
-      item(`Skipped ${unsafeSkipped} unsafe skill name(s) (possible path traversal — nothing written)`, {
-        glyph: sym.failure,
-        color: "red",
-      });
-    }
-    if (unsafeSkipped > 0) {
-      // Fail closed: an unsafe third-party skill name means the install is
-      // not trustworthy — report it as a hard failure so automation notices.
-      failure(`skills add failed for ${agentKey}: ${unsafeSkipped} unsafe skill name(s) skipped`);
-      return 1;
-    }
-    if (referenceSkipped > 0) {
-      item(`Skipped ${referenceSkipped} reference-only skill(s) (no command file)`, {
-        glyph: sym.info,
-        color: "gray",
-      });
+      if (unsafeSkipped > 0) {
+        // Fail closed: an unsafe third-party skill name means the install is
+        // not trustworthy — report it as a hard failure so automation notices.
+        failure(`skills add failed for ${agentKey}: ${unsafeSkipped} unsafe skill name(s) skipped`);
+        return 1;
+      }
+      if (referenceSkipped > 0) {
+        item(`Skipped ${referenceSkipped} reference-only skill(s) (no command file)`, {
+          glyph: sym.info,
+          color: "gray",
+        });
+      }
     }
 
     const agentHookConfig = getHookAgentConfig(agentKey);
@@ -252,7 +256,7 @@ export async function cmdAdd(args, flags) {
         if (!existsSync(targetHooksPath)) {
           writeFileSync(targetHooksPath, JSON.stringify(manifest, null, 2) + "\n", "utf-8");
         }
-        const resolvedHooks = resolveHooks(manifest, agentHookConfig);
+        const resolvedHooks = resolveHooks(manifest, agentHookConfig, skills.map((s) => s.name));
         const hookCount = Object.keys(resolvedHooks).length;
         if (hookCount > 0) {
           const dispatcherPath = installDispatcher(projectRoot);
@@ -273,8 +277,13 @@ export async function cmdAdd(args, flags) {
               glyph: sym.success,
               color: "green",
             });
+            if (agentHookConfig.trust_note) {
+              item(agentHookConfig.trust_note, { glyph: sym.info, color: "yellow" });
+            }
           }
         } else {
+          // Strip hooks a previous install wired for skills no longer installed.
+          installHooks(agentKey, projectRoot, resolvedHooks, isGlobal ? agent.global_skills_dir : agent.skills_dir);
           item(`Hooks: none applicable for ${agentKey} in .hooks.json`, {
             glyph: sym.info,
             color: "yellow",
@@ -370,50 +379,51 @@ export async function cmdUpdate(args, flags) {
     if (skills.length === 0) continue;
 
     const commandsDir = agent.commands_dir;
-    if (!commandsDir) continue;
-
-    const absCommandsDir = resolve(projectRoot, expandTilde(commandsDir));
-    mkdirSync(absCommandsDir, { recursive: true });
     let updated = 0;
     let skipped = 0;
     let unsafeSkipped = 0;
 
-    for (const skill of skills) {
-      let filename;
-      let filepath;
-      try {
-        assertSafeSkillName(skill.name, prefix);
-        filename = commandFilename(skill, agent, { prefix });
-        filepath = resolveCommandPath(absCommandsDir, filename);
-      } catch (e) {
-        unsafeSkipped++;
-        item(`Skipped unsafe skill name "${skill.name}" (${e.message})`, { glyph: sym.failure, color: "red" });
-        continue;
-      }
-      if (isReferenceOnly(skill)) {
-        if (!existsSync(filepath)) continue; // nothing to clean up — not a skip
-        if (isGenerated(readFileSync(filepath, "utf-8"))) {
-          rmSync(filepath);
-          updated++;
-        } else {
-          skipped++;
-        }
-        continue;
-      }
+    if (commandsDir) {
+      const absCommandsDir = resolve(projectRoot, expandTilde(commandsDir));
+      mkdirSync(absCommandsDir, { recursive: true });
 
-      if (existsSync(filepath)) {
-        const existing = readFileSync(filepath, "utf-8");
-        if (isGenerated(existing)) {
+      for (const skill of skills) {
+        let filename;
+        let filepath;
+        try {
+          assertSafeSkillName(skill.name, prefix);
+          filename = commandFilename(skill, agent, { prefix });
+          filepath = resolveCommandPath(absCommandsDir, filename);
+        } catch (e) {
+          unsafeSkipped++;
+          item(`Skipped unsafe skill name "${skill.name}" (${e.message})`, { glyph: sym.failure, color: "red" });
+          continue;
+        }
+        if (isReferenceOnly(skill)) {
+          if (!existsSync(filepath)) continue; // nothing to clean up — not a skip
+          if (isGenerated(readFileSync(filepath, "utf-8"))) {
+            rmSync(filepath);
+            updated++;
+          } else {
+            skipped++;
+          }
+          continue;
+        }
+
+        if (existsSync(filepath)) {
+          const existing = readFileSync(filepath, "utf-8");
+          if (isGenerated(existing)) {
+            const content = generateCommand(skill, agent, { mode, prefix, source: "upgrade" });
+            writeFileSync(filepath, content, "utf-8");
+            updated++;
+          } else {
+            skipped++;
+          }
+        } else {
           const content = generateCommand(skill, agent, { mode, prefix, source: "upgrade" });
           writeFileSync(filepath, content, "utf-8");
           updated++;
-        } else {
-          skipped++;
         }
-      } else {
-        const content = generateCommand(skill, agent, { mode, prefix, source: "upgrade" });
-        writeFileSync(filepath, content, "utf-8");
-        updated++;
       }
     }
 
@@ -436,14 +446,13 @@ export async function cmdUpdate(args, flags) {
     if (agentHookConfig) {
       const localManifest = readLocalHooksManifest(projectRoot);
       if (localManifest && localManifest.hooks) {
-        const resolvedHooks = resolveHooks(localManifest, agentHookConfig);
+        const resolvedHooks = resolveHooks(localManifest, agentHookConfig, skills.map((s) => s.name));
         const hookCount = Object.keys(resolvedHooks).length;
-        if (hookCount > 0) {
-          installDispatcher(projectRoot);
-          const skillsDir2 = isGlobal ? agent.global_skills_dir : agent.skills_dir;
-          installHooks(agentKey, projectRoot, resolvedHooks, skillsDir2);
-          item(`hooks re-generated (${hookCount})`, { glyph: sym.success, color: "green" });
-        }
+        const skillsDir2 = isGlobal ? agent.global_skills_dir : agent.skills_dir;
+        if (hookCount > 0) installDispatcher(projectRoot);
+        // Zero resolved hooks strips stale entries for skills no longer installed.
+        installHooks(agentKey, projectRoot, resolvedHooks, skillsDir2);
+        item(`hooks re-generated (${hookCount})`, { glyph: sym.success, color: "green" });
       }
     }
   }
@@ -452,47 +461,110 @@ export async function cmdUpdate(args, flags) {
 }
 
 // ── remove ─────────────────────────────────────────────────────────────
+// Undoes everything `add` wrote: skill files (via `npx skills remove`, which
+// also updates skills-lock.json), generated commands, hook config, the
+// dispatcher and the hooks manifest (adlc-cli#144). With --skill <name>, only
+// that skill goes; hooks are re-resolved for the skills that remain.
 export async function cmdRemove(args, flags) {
   const projectRoot = process.cwd();
   const agents = targetAgents(flags);
+  const isGlobal = flags.global || false;
+  const oneSkill = flags.skill && flags.skill !== "*" ? flags.skill : null;
+  if (oneSkill) assertSafeSkillName(oneSkill, flags.prefix || null);
 
   for (const agentKey of agents) {
     const agent = getAgent(agentKey);
     if (!agent) continue;
+    const skillsDir = isGlobal ? agent.global_skills_dir : agent.skills_dir;
+    const installed = skillsDir ? await findInstalledSkills(skillsDir, projectRoot) : [];
 
-    const commandsDir = agent.commands_dir;
-    if (!commandsDir) continue;
+    out("");
+    out(combine(style("▸", ACCENT), ' ', style(`${agent.name} (${agentKey})`, "bold")));
 
-    const absCommandsDir = resolve(projectRoot, expandTilde(commandsDir));
-    const removed = removeGeneratedCommands(absCommandsDir);
-
-    if (removed > 0) {
-      out("");
-      out(combine(style("▸", ACCENT), ' ', style(`${agent.name} (${agentKey})`, "bold")));
-      item(`removed ${removed} command file(s)`, { glyph: sym.success, color: "green" });
+    // 1. Skill files.
+    if (installed.length > 0 && (!oneSkill || installed.some((s) => s.name === oneSkill))) {
+      const npxArgs = ["--yes", resolveSkillsPackageSpec(), "remove", "-a", resolveNpxAgent(agentKey)];
+      // `skills remove -s '*'` matches nothing — name each skill explicitly.
+      for (const name of oneSkill ? [oneSkill] : installed.map((s) => s.name)) npxArgs.push("-s", name);
+      if (isGlobal) npxArgs.push("-g");
+      npxArgs.push("-y");
+      item(`npx ${npxArgs.join(" ")}`, { glyph: sym.arrow, color: "gray" });
+      const result = spawnNpxSync(npxArgs, { stdio: "inherit", cwd: projectRoot });
+      if (result.status !== 0) {
+        item(`npx skills remove failed for ${agentKey}`, { glyph: sym.failure, color: "red" });
+        const spawnError = describeSpawnError(result);
+        if (spawnError) item(`spawn error: ${spawnError}`, { glyph: sym.info, color: "gray" });
+        failure(`skills remove failed for ${agentKey}`);
+        return result.status || 1;
+      }
+      // skills@1.5.18 (the Node <22.20 pin) reports success but leaves the
+      // copied skill dirs and lock entries — finish the job deterministically.
+      const names = oneSkill ? [oneSkill] : installed.map((s) => s.name);
+      const leftover = purgeSkills(projectRoot, skillsDir, names, isGlobal);
+      if (leftover > 0) item(`removed ${leftover} leftover skill dir(s)`, { glyph: sym.success, color: "green" });
     }
 
-    if (getHookAgentConfig(agentKey)) {
-      const hookResult = removeHooks(agentKey, projectRoot);
-      if (hookResult) {
-        if (hookResult.action === "deleted") {
-          const path = join(projectRoot, hookResult.path);
-          if (existsSync(path)) rmSync(path);
-          item(`removed hook config ${hookResult.path}`, { glyph: sym.success, color: "green" });
-        } else if (hookResult.action === "cleaned") {
-          item(`cleaned hook entries from ${hookResult.path}`, {
-            glyph: sym.success,
-            color: "green",
-          });
-        } else if (hookResult.action === "manual") {
-          item(`hook config merged into ${hookResult.path} — remove manually`, {
-            glyph: sym.info,
-            color: "yellow",
-          });
+    // 2. Generated command files (user-edited ones are kept).
+    let removed = 0;
+    for (const dir of [agent.commands_dir, agent.legacy_commands_dir]) {
+      if (!dir) continue;
+      const absDir = resolve(projectRoot, expandTilde(dir));
+      if (oneSkill) {
+        const skill = installed.find((s) => s.name === oneSkill) || { name: oneSkill, frontmatter: {} };
+        let filepath;
+        try {
+          filepath = resolveCommandPath(absDir, commandFilename(skill, agent, { prefix: flags.prefix || null }));
+        } catch {
+          continue;
         }
+        if (existsSync(filepath) && isGenerated(readFileSync(filepath, "utf-8"))) {
+          rmSync(filepath);
+          removed++;
+        }
+      } else {
+        removed += removeGeneratedCommands(absDir);
+      }
+    }
+    if (removed > 0) item(`removed ${removed} command file(s)`, { glyph: sym.success, color: "green" });
+
+    // 3. Hook config.
+    if (!getHookAgentConfig(agentKey)) continue;
+    if (oneSkill) {
+      const manifest = readLocalHooksManifest(projectRoot);
+      if (manifest) {
+        const remaining = installed.map((s) => s.name).filter((n) => n !== oneSkill);
+        const resolvedHooks = resolveHooks(manifest, getHookAgentConfig(agentKey), remaining);
+        installHooks(agentKey, projectRoot, resolvedHooks, skillsDir);
+        item(`hooks re-generated (${Object.keys(resolvedHooks).length})`, { glyph: sym.success, color: "green" });
+      }
+      continue;
+    }
+    const hookResult = removeHooks(agentKey, projectRoot);
+    if (hookResult) {
+      if (hookResult.action === "deleted") {
+        const path = join(projectRoot, hookResult.path);
+        if (existsSync(path)) rmSync(path);
+        const parent = dirname(path);
+        if (parent !== projectRoot && existsSync(parent) && readdirSync(parent).length === 0) rmSync(parent, { recursive: true });
+        item(`removed hook config ${hookResult.path}`, { glyph: sym.success, color: "green" });
+      } else if (hookResult.action === "cleaned") {
+        item(`cleaned hook entries from ${hookResult.path}`, {
+          glyph: sym.success,
+          color: "green",
+        });
+      } else if (hookResult.action === "manual") {
+        item(`hook config merged into ${hookResult.path} — remove manually`, {
+          glyph: sym.info,
+          color: "yellow",
+        });
       }
     }
   }
+
+  tidyEmptySkillState(projectRoot, agents, isGlobal);
+
+  // Shared files go only on a full remove — other skills may still use them.
+  if (oneSkill) return 0;
 
   const dispatcherPath = join(projectRoot, ".agents", "dispatcher.mjs");
   if (existsSync(dispatcherPath)) {
@@ -500,6 +572,8 @@ export async function cmdRemove(args, flags) {
     out("");
     item(`Removed dispatcher: .agents/dispatcher.mjs`, { glyph: sym.success, color: "green" });
   }
+  const agentsDir = join(projectRoot, ".agents");
+  if (existsSync(agentsDir) && readdirSync(agentsDir).length === 0) rmSync(agentsDir, { recursive: true });
 
   const hooksPath = join(projectRoot, ".hooks.json");
   if (existsSync(hooksPath)) {
@@ -514,6 +588,56 @@ export async function cmdRemove(args, flags) {
   }
 
   return 0;
+}
+
+function purgeSkills(projectRoot, skillsDir, names, isGlobal) {
+  let removed = 0;
+  const absSkills = resolve(projectRoot, expandTilde(skillsDir));
+  for (const name of names) {
+    try {
+      assertSafeSkillName(name, null);
+    } catch {
+      continue;
+    }
+    const dir = join(absSkills, name);
+    if (existsSync(dir)) {
+      rmSync(dir, { recursive: true, force: true });
+      removed++;
+    }
+  }
+  if (isGlobal) return removed;
+  const lockPath = join(projectRoot, "skills-lock.json");
+  if (existsSync(lockPath)) {
+    try {
+      const lock = JSON.parse(readFileSync(lockPath, "utf-8"));
+      if (lock.skills && names.some((n) => n in lock.skills)) {
+        for (const n of names) delete lock.skills[n];
+        writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n", "utf-8");
+      }
+    } catch {}
+  }
+  return removed;
+}
+
+// `npx skills remove` leaves an empty skills dir and a lock with no skills.
+function tidyEmptySkillState(projectRoot, agents, isGlobal) {
+  if (isGlobal) return;
+  for (const agentKey of agents) {
+    const dir = getAgent(agentKey)?.skills_dir;
+    if (!dir) continue;
+    const abs = resolve(projectRoot, dir);
+    if (existsSync(abs) && readdirSync(abs).length === 0) rmSync(abs, { recursive: true });
+  }
+  const lockPath = join(projectRoot, "skills-lock.json");
+  if (existsSync(lockPath)) {
+    try {
+      const lock = JSON.parse(readFileSync(lockPath, "utf-8"));
+      if (!lock.skills || Object.keys(lock.skills).length === 0) {
+        rmSync(lockPath);
+        item(`Removed empty skills-lock.json`, { glyph: sym.success, color: "green" });
+      }
+    } catch {}
+  }
 }
 
 // ── status ─────────────────────────────────────────────────────────────
