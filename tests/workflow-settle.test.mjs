@@ -66,8 +66,9 @@ for (const [name, path] of Object.entries(WORKFLOWS)) {
     assert.match(run, /--checks/, "settle must pass --checks (REQUIRED by settle-run.sh)");
     assert.match(run, /--since/, "settle must pass --since");
     // These workflows have no checks step: the documented meaning of `none`
-    // is exactly this runner. There is no CHECKS_STATUS to map.
-    assert.match(run, /--checks', 'none'/, "no checks step in these workflows -> --checks none");
+    // is exactly this runner. There is no CHECKS_STATUS to map. (Sibling
+    // style packs the spawnSync argv without spaces: '--checks','none'.)
+    assert.match(run, /--checks','none'/, "no checks step in these workflows -> --checks none");
     // `--since` comes from the engine's own run state, not an invented value.
     assert.match(run, /state\.json/, "settle must read the run's state.json");
     assert.match(run, /created_at/, "settle must read .created_at (the engine writes it)");
@@ -77,6 +78,22 @@ for (const [name, path] of Object.entries(WORKFLOWS)) {
     assert.match(run, /ADLC_RUN_ID is not set/);
     assert.match(run, /factory-runbook helpers not installed/);
     assert.match(run, /cannot read .*state\.json|state\.json has no \.created_at/);
+  });
+
+  // Regression (factory-review Important 1 on adlc-workspace#467): the
+  // engine's ShellStep executes `run` through node's `exec` with no shell
+  // override — /bin/sh on Unix, cmd.exe on Windows — and cmd.exe does not
+  // parse heredocs, so a heredoc body fails the runner at settle on Windows.
+  // The behaviour tests below pipe the script through `sh -c` directly and
+  // the engine end-to-end test skips on win32, so neither can catch this;
+  // pin the sibling steps' cmd.exe-safe `node -e` one-liner form instead.
+  test(`factory-${name}: settle run body is a cmd.exe-safe node -e one-liner`, async () => {
+    const engine = new WorkflowEngine(tempDir(`settle-oneliner-${name}-`));
+    const def = await engine.loadWorkflow(path);
+    const run = def.steps[def.steps.length - 1].run;
+    assert.doesNotMatch(run, /<</, "settle must not use a heredoc: cmd.exe cannot parse it");
+    assert.match(run, /^node -e/, "settle must be a node -e one-liner, like run-branch/publish-spec/run-branch-execute");
+    assert.doesNotMatch(run, /%/, "no cmd.exe % metacharacter outside the quoted argument");
   });
 }
 
