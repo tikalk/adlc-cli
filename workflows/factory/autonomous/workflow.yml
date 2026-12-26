@@ -13,3 +13,79 @@ steps:
     command: factory-mission
     input:
       args: "--issue {{ inputs.issue_ref }}"
+
+  # Run-end settle (adlc-workspace#467): call the factory-runbook skill's
+  # settle-run.sh once, as the LAST thing the runner does, after the run AND
+  # its checks (the placement contract in ADR-amendment-2, one lifecycle state
+  # machine; reference implementation: adlc-argo-wf!168). This runner declares
+  # no checks step, so --checks is `none` — the flag's documented meaning:
+  # this runner has no checks step. `--run-status` is `succeeded`: a failed
+  # `execute` fails the engine before settle, so settle only ever runs on a
+  # run that reached it. `--since` is read from the engine's own run state
+  # (.adlc/workflows/runs/$ADLC_RUN_ID/state.json, `.created_at` — written at
+  # run start by the engine, not by this step). The missing-helper case
+  # follows this repo's shell-step convention (run-branch, publish-spec,
+  # run-branch-execute): report `skipped` into the step output and continue —
+  # a project without the factory-runbook helpers installed has no tracker
+  # for settle-run.sh to talk to. Everything else fails closed: a missing
+  # ADLC_RUN_ID, an unreadable state.json, a missing .created_at, or a
+  # non-zero settle-run.sh exits 1 BEFORE/AT the settle call, so a runner
+  # that cannot settle says so instead of silently leaving the issue on
+  # `executing`. settle itself never carries continue_on_error (the engine
+  # supports the field, src/workflow/engine.mjs): it is the run's last chance
+  # to fail. Values reach the script through `env:` only (data, never shell
+  # source); the script text has no template expression.
+  - id: settle
+    type: shell
+    run: |-
+      node - <<'ADLC_SETTLE'
+      'use strict';
+      const fs = require('fs');
+      const cp = require('child_process');
+      const path = require('path');
+
+      const settleRun = '.agents/skills/factory-runbook/scripts/bash/settle-run.sh';
+      const runId = process.env.ADLC_RUN_ID;
+      if (!runId) {
+        console.error('settle: ADLC_RUN_ID is not set');
+        process.exit(1);
+      }
+      const stateFile = path.join('.adlc', 'workflows', 'runs', runId, 'state.json');
+      let since = '';
+      try {
+        const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+        since = state.created_at || '';
+      } catch (e) {
+        console.error('settle: cannot read ' + stateFile + ': ' + e.message);
+        process.exit(1);
+      }
+      if (!since) {
+        console.error('settle: state.json has no .created_at');
+        process.exit(1);
+      }
+      if (!fs.existsSync(settleRun)) {
+        const m = 'settle: skipped settle-run.sh (factory-runbook helpers not installed)';
+        console.error(m);
+        console.log(m);
+        const o = process.env.ADLC_STEP_OUTPUT;
+        if (o) {
+          let d = {};
+          try { d = JSON.parse(fs.readFileSync(o, 'utf8')); } catch (e) {}
+          d.skipped = m.slice(0, 2000);
+          fs.writeFileSync(o, JSON.stringify(d));
+        }
+        process.exit(0);
+      }
+      const r = cp.spawnSync('bash', [settleRun, '--run-status', 'succeeded', '--checks', 'none', '--since', since], {
+        cwd: '.', stdio: 'inherit', timeout: 300000
+      });
+      if (r.error) {
+        console.error('settle: failed to spawn settle-run.sh: ' + r.error.message);
+        process.exit(1);
+      }
+      if (r.status !== 0) {
+        console.error('settle: settle-run.sh exited ' + r.status);
+        process.exit(1);
+      }
+      process.exit(0);
+      ADLC_SETTLE
