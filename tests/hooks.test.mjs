@@ -449,6 +449,82 @@ describe("Hooks: pre_tool_use runtime behavior (generated plugin executed)", STR
     }
   });
 
+  it("V2 enforce fails closed when non-zero exit carries allow verdict while unattended", async () => {
+    const dir = await setupRuntimeProject("enforce");
+    try {
+      const r = runHarness(dir, "v2", WRITE_EVENT, {
+        STUB_VERDICT: ALLOW,
+        STUB_EXIT: "2",
+        ADLC_RUN_ID: "run-123",
+      });
+      assert.equal(r.status, 0);
+      assert.match(r.out, /^THREW:memory-guard deny \[guard-unreachable\]/);
+      assert.match(r.err, /no verdict from guard \(fail-closed unattended\)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("V2 log-only logs fail-open log-only (never fail-closed) on missing verdict while unattended", async () => {
+    const dir = await setupRuntimeProject("log-only");
+    try {
+      const r = runHarness(dir, "v2", WRITE_EVENT, {
+        STUB_EXIT: "1",
+        ADLC_RUN_ID: "run-123",
+      });
+      assert.equal(r.status, 0);
+      assert.equal(r.out, "RESULT:allowed");
+      assert.match(r.err, /no verdict from guard \(fail-open log-only\)/);
+      assert.doesNotMatch(r.err, /fail-closed/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("V1 post_tool_use (tool.execute.after) skips _guardAct and never throws guard-unreachable", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "adlc-guard-v1-after-"));
+    try {
+      const resolved = resolveHooks(
+        { hooks: { post_tool_use: [{ skill: "audit-hook", timeout: 10, mode: "enforce" }] } },
+        { canonical_to_native: { post_tool_use: "tool.execute.after" }, format: "ts-plugin" },
+      );
+      await installHooks("opencode", dir, resolved, null);
+      const content = readFileSync(join(dir, ".opencode/plugins/adlc-skills-hooks.ts"), "utf-8");
+      assert.match(content, /"tool\.execute\.after"/);
+      assert.doesNotMatch(content, /_guardAct\(_out/);
+      assert.doesNotMatch(content, /memory-guard deny/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("V1 enforce does not push malformed non-JSON stdout into output.system", async () => {
+    const dir = await setupRuntimeProject("enforce");
+    try {
+      const probe = `import { pathToFileURL } from "node:url"
+import { join } from "node:path"
+const mod = await import(pathToFileURL(join(process.cwd(), ".opencode/plugins/adlc-skills-hooks.ts")).href)
+const hooks = await mod.default.server({ directory: process.cwd() })
+const out = { system: [] }
+await hooks["tool.execute.before"](${JSON.stringify(WRITE_EVENT)}, out)
+console.log("SYSTEM_LEN:" + out.system.length)
+`;
+      writeFileSync(join(dir, "probe-v1-sys.mjs"), probe);
+      const env = { ...process.env, STUB_VERDICT: "not-json", STUB_EXIT: "0" };
+      delete env.ADLC_RUN_ID;
+      const res = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", join(dir, "probe-v1-sys.mjs")],
+        { cwd: dir, env, encoding: "utf-8" },
+      );
+      assert.equal(res.status, 0);
+      assert.equal((res.stdout || "").trim(), "SYSTEM_LEN:0");
+      assert.match(res.stderr || "", /no verdict from guard \(fail-open attended\)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("V2 payload flattens to the dispatcher contract and normalizes V2 tool ids", async () => {
     const dir = await setupRuntimeProject("enforce");
     try {
