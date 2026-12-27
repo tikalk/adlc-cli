@@ -278,6 +278,13 @@ export function resolveHooks(manifest, agentConfig) {
       // pre_tool_use blocking semantics (Layer 5): "log-only" (default) only
       // records verdicts; "enforce" blocks the tool call on deny. Any other
       // value falls back to log-only (fail-open rollout default).
+      //
+      // Contract reminder for handler generators: the guard script exits 1
+      // on deny with exactly one verdict line on stdout, so a deny verdict
+      // only exists on the failed child's captured stdout — handlers must
+      // recover it from the runEvent error (_guardOut), not from a returned
+      // string. No verdict at all is an infra failure: fail-open attended,
+      // fail-closed unattended (ADLC_RUN_ID set).
       mode: h.mode === "enforce" ? "enforce" : "log-only",
       nativeEvent,
     }));
@@ -317,6 +324,10 @@ export function installHooks(agentKey, projectRoot, resolvedEvents, agentSkillsD
 function generateOpenCodePlugin(agentKey, projectRoot, resolvedEvents, skillsDir, agentConfig) {
   const v1Entries = buildOpenCodeHooks(resolvedEvents, skillsDir, agentConfig);
   const v2SetupBody = buildOpenCodeV2Setup(resolvedEvents, agentConfig);
+  // The shared _guardAct helper is generated with its enforce branches only
+  // when a pre_tool_use handler runs in enforce mode — a log-only rollout
+  // plugin contains no blocking code path at all.
+  const anyEnforce = (resolvedEvents.pre_tool_use || []).some((h) => h && h.mode === "enforce");
 
   const content = `// ${MARKER} — do not edit
 // Hybrid opencode 1.x (>=1.18.29 object entrypoints) + 2.x plugin.
@@ -354,7 +365,14 @@ function runEvent(command: string, event: string, timeoutSec: number, payload: s
     })
     return result
   } catch (e) {
-    throw new Error("adlc event " + command + " (" + event + ") failed: " + (e as Error).message)
+    const err = new Error("adlc event " + command + " (" + event + ") failed: " + (e as Error).message)
+    // Preserve the child's captured streams on the wrapper error: the guard
+    // exits 1 on deny with its verdict line on stdout, and pre_tool_use
+    // handlers recover the verdict from here (_guardOut). Without this the
+    // deny verdict is lost and enforcement silently fails open.
+    ;(err as any).stdout = (e as any).stdout
+    ;(err as any).stderr = (e as any).stderr
+    throw err
   }
 }
 
@@ -363,7 +381,7 @@ function runEvent(command: string, event: string, timeoutSec: number, payload: s
 function _callJson(_input: any): string {
   try {
     const args = _input?.tool?.arguments ?? _input?.arguments ?? {}
-    const tool = _input?.tool ?? _input?.toolName ?? "unknown"
+    const tool = _guardTool(_input?.tool ?? _input?.toolName)
     return JSON.stringify({
       tool,
       path: args.filePath ?? args.path ?? "",
@@ -374,6 +392,97 @@ function _callJson(_input: any): string {
     return "{}"
   }
 }
+
+// Serialize a V2 tool hook event for the dispatcher stdin (Layer 5). V2
+// events are {tool, input, sessionID, ...}; input carries the tool's own
+// arguments (filePath for write/edit, command for shell).
+function _callJsonV2(event: any): string {
+  try {
+    const input = event?.input ?? event?.tool?.arguments ?? event?.arguments ?? {}
+    return JSON.stringify({
+      tool: _guardTool(event?.tool),
+      path: input.filePath ?? input.path ?? "",
+      command: input.command ?? "",
+      attended: !process.env.ADLC_RUN_ID,
+    })
+  } catch {
+    return "{}"
+  }
+}
+
+// Normalize an opencode tool id to the guard contract's vocabulary
+// (write|edit|bash): opencode v2 names the shell tool "shell" and ships a
+// "patch" write-like tool; map both so policy clauses keep matching.
+function _guardTool(toolRaw: any): string {
+  const t = typeof toolRaw === "string" ? toolRaw : (toolRaw && typeof toolRaw.tool === "string" ? toolRaw.tool : "unknown")
+  return t === "shell" ? "bash" : t === "patch" ? "edit" : t
+}
+
+// Recover the guard's verdict text from a runEvent return value or from a
+// failed execFileSync error. The guard exits 1 on deny with the verdict on
+// stdout, so a deny verdict exists ONLY on the error's captured stdout —
+// handlers that parse just the return value never see one.
+function _guardOut(ctx: any, e?: any): string {
+  const direct = typeof ctx === "string" ? ctx.trim() : ""
+  if (direct) return direct
+  const captured = e && typeof (e as any).stdout === "string" ? (e as any).stdout : ""
+  return captured.trim()
+}
+
+// Parse a verdict line into its decision parts. The guard contract is
+// exactly one JSON verdict line ({decision: "allow"|"warn"|"deny", ...});
+// missing or malformed non-deny output is an infra failure (valid: false —
+// handled by _guardAct's no-verdict branch).
+function _guardDeny(out: string): { valid: boolean; deny: boolean; record: string; reason: string } {
+  const trimmed = out.trim()
+  if (!trimmed) return { valid: false, deny: false, record: "", reason: "" }
+  try {
+    const v = JSON.parse(trimmed)
+    if (v && typeof v === "object" && (v.decision === "allow" || v.decision === "warn" || v.decision === "deny")) {
+      return {
+        valid: true,
+        deny: v.decision === "deny",
+        record: typeof v.record === "string" ? v.record : "",
+        reason: typeof v.reason === "string" ? v.reason : "",
+      }
+    }
+  } catch {}
+  if (/"decision"\\s*:\\s*"deny"/.test(trimmed)) {
+    return { valid: true, deny: true, record: "", reason: "" }
+  }
+  return { valid: false, deny: false, record: "", reason: "" }
+}
+
+// Mode-aware verdict action shared by the V1/V2 pre_tool_use handlers.
+// enforce: deny verdicts throw — opencode converts a tool-hook throw into a
+// Tool.Error and the call never executes. log-only: denials surface on
+// stderr and never block (fail-open rollout default). A run with NO valid
+// verdict (dispatcher crash/timeout/corrupt output) — or a non-zero exit
+// whose stdout did NOT explicitly deny (e.g. crash after printing "allow")
+// — is fail-open attended/log-only and fail-closed unattended when enforcing.
+${anyEnforce ? `function _guardAct(out: string, isEnforce: boolean, hookLabel: string, failed: boolean = false): { valid: boolean; deny: boolean } {
+  const d = _guardDeny(out)
+  if (d.deny && isEnforce) {
+    throw new Error("memory-guard deny" + (d.record ? \` [\${d.record}]\` : "") + (d.reason ? \`: \${d.reason}\` : ""))
+  }
+  if (!d.valid || (failed && !d.deny)) {
+    const modeNote = isEnforce && process.env.ADLC_RUN_ID ? "closed unattended" : process.env.ADLC_RUN_ID ? "open log-only" : "open attended"
+    console.error("adlc " + hookLabel + " hook failed: no verdict from guard (fail-" + modeNote + ")")
+    if (isEnforce && process.env.ADLC_RUN_ID) {
+      throw new Error("memory-guard deny [guard-unreachable]: policy guard returned no verdict while unattended (ADLC_RUN_ID set)")
+    }
+    return { valid: false, deny: false }
+  }
+  if (d.deny) console.error("adlc policy denial (log-only):", out)
+  return { valid: true, deny: d.deny }
+}` : `function _guardAct(out: string, isEnforce: boolean, hookLabel: string, failed: boolean = false): { valid: boolean; deny: boolean } {
+  const d = _guardDeny(out)
+  // Log-only rollout: nothing ever blocks — the enforce branches are
+  // generated only when a pre_tool_use handler runs in enforce mode.
+  if (d.deny) console.error("adlc policy denial (log-only):", out)
+  else if (!d.valid || failed) console.error("adlc " + hookLabel + " hook failed: no verdict from guard (fail-" + (process.env.ADLC_RUN_ID ? "open log-only" : "open attended") + ")")
+  return { valid: d.valid && !failed, deny: d.deny }
+}`}
 
 // Drain the pending nudge into the last user message (V1 shape). Called at
 // the TOP of messages.transform — before the session_start early-return
@@ -572,13 +681,36 @@ function buildOpenCodeV2Setup(resolvedEvents, agentConfig) {
           }`);
       } else if (nativeEvent === "tool.execute.before" || nativeEvent === "tool.execute.after") {
         const v2Hook = nativeEvent === "tool.execute.before" ? "execute.before" : "execute.after";
-        lines.push(`      await ctx.tool.hook(${JSON.stringify(v2Hook)}, (event: any) => {
+        if (nativeEvent === "tool.execute.before") {
+          // Layer 5: the guard exits 1 on deny with its verdict on stdout, so
+          // the verdict is recovered from the failed runEvent error's captured
+          // stdout (_guardOut). _guardAct throws on deny in enforce mode —
+          // opencode converts a tool-hook throw into a Tool.Error and the
+          // call never executes — and only logs it in log-only mode. The
+          // payload uses _callJsonV2: V2 events are {tool, input, ...} and
+          // must be flattened to the dispatcher's flat stdin contract.
+          const isEnforce = h.mode === "enforce";
+          lines.push(`      await ctx.tool.hook(${JSON.stringify(v2Hook)}, (event: any) => {
+        let _out = ""
+        let _failed = false
         try {
-          runEvent(${JSON.stringify(h.skill)}, ${JSON.stringify(canonicalEvent)}, ${h.timeout}, JSON.stringify(event))
+          _out = runEvent(${JSON.stringify(h.skill)}, ${JSON.stringify(canonicalEvent)}, ${h.timeout}, _callJsonV2(event))
+        } catch (e) {
+          _failed = true
+          _out = _guardOut(undefined, e)
+          if (!_out) console.error(${JSON.stringify(`adlc ${v2Hook} hook failed:`)}, (e as Error).message)
+        }
+        _guardAct(_out, ${isEnforce}, ${JSON.stringify(v2Hook)}, _failed)
+      })`);
+        } else {
+          lines.push(`      await ctx.tool.hook(${JSON.stringify(v2Hook)}, (event: any) => {
+        try {
+          runEvent(${JSON.stringify(h.skill)}, ${JSON.stringify(canonicalEvent)}, ${h.timeout}, _callJsonV2(event))
         } catch (e) {
           console.error(${JSON.stringify(`adlc ${v2Hook} hook failed:`)}, (e as Error).message)
         }
       })`);
+        }
       }
     }
   }
@@ -718,31 +850,39 @@ function buildOpenCodeHooks(resolvedEvents, skillsDir, agentConfig) {
       } catch (e) {
         console.error("adlc session.deleted hook failed:", (e as Error).message)
       }`);
-      } else {
-        // Generic fallback for tool.execute.before/after etc.
+      } else if (nativeEvent === "tool.execute.before") {
         // Enforce mode (Layer 5): a deny verdict must BLOCK the tool call —
         // opencode execute.before denies by throwing. Log-only stays
         // fail-open: verdict is surfaced on stderr, never thrown.
+        //
+        // The guard exits 1 on deny with its verdict line on stdout, so the
+        // verdict is recovered from the failed runEvent error's captured
+        // stdout (_guardOut) — never from the thrown message alone. A
+        // non-zero exit without a deny verdict is treated as an infra failure.
         const isEnforce = h.mode === "enforce";
-        const blockBlock = isEnforce
-          ? `        const _verdict = ctx && ctx.trim() ? ctx : ""
-        const _m = _verdict.match(/"decision"\\s*:\\s*"(\\w+)"/)
-        if (_m && _m[1] === "deny") {
-          let _reason = "", _record = ""
-          try { const _v = JSON.parse(_verdict); _reason = _v.reason || ""; _record = _v.record || "" } catch {}
-          throw new Error("memory-guard deny" + (_record ? \` [\${_record}]\` : "") + (_reason ? \`: \${_reason}\` : ""))
-        }`
-          : `        if (ctx && ctx.includes('"decision":"deny"')) {
-          console.error("adlc policy denial (log-only):", ctx)
-        }`;
+        entries.push(`    "${nativeEvent}": async (_input, output) => {
+      let _out = ""
+      let _failed = false
+      try {
+        _out = runEvent(${JSON.stringify(h.skill)}, ${JSON.stringify(canonicalEvent)}, ${h.timeout}, _callJson(_input))
+      } catch (e) {
+        _failed = true
+        _out = _guardOut(undefined, e)
+        if (!_out) console.error(${JSON.stringify(`adlc ${nativeEvent} hook failed:`)}, (e as Error).message)
+      }
+      const _verdict = _guardAct(_out, ${isEnforce}, ${JSON.stringify(nativeEvent)}, _failed)
+      if (_verdict.valid && !_verdict.deny && _out && output.system) output.system.push(_out)
+    }`);
+      } else {
+        // Post-tool and other non-guard hooks (e.g. tool.execute.after) run
+        // without _guardAct: they have no verdict contract and cannot block
+        // an already-executed tool call (mirrors buildOpenCodeV2Setup).
         entries.push(`    "${nativeEvent}": async (_input, output) => {
       try {
         const ctx = runEvent(${JSON.stringify(h.skill)}, ${JSON.stringify(canonicalEvent)}, ${h.timeout}, _callJson(_input))
-${blockBlock}
         if (ctx && output.system) output.system.push(ctx)
       } catch (e) {
         console.error(${JSON.stringify(`adlc ${nativeEvent} hook failed:`)}, (e as Error).message)
-${isEnforce ? `        if ((e as Error).message.startsWith("memory-guard deny")) throw e` : ""}
       }
     }`);
       }
