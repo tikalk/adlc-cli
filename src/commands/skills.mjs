@@ -3,7 +3,7 @@
 
 import { writeFileSync, readFileSync, mkdirSync, existsSync, rmSync, copyFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { AGENTS, resolveNpxAgent, getAgent, getHookAgentConfig } from "../registry.mjs";
+import { AGENTS, resolveNpxAgent, getAgent, getHookAgentConfig, installAgentKey } from "../registry.mjs";
 import { findInstalledSkills, detectAdlc, expandTilde } from "../source.mjs";
 import { spawnNpxSync, resolveSkillsPackageSpec } from "../utils/spawn.mjs";
 import { normalizePs1Scripts } from "../utils/encoding.mjs";
@@ -50,7 +50,8 @@ function agentHeader(agent, agentKey) {
 const ALL_AGENTS = () => Object.keys(AGENTS).filter((key) => key !== "generic");
 
 function targetAgents(flags) {
-  if (flags.agents && flags.agents.length > 0) return flags.agents;
+  // installAgentKey: `-a gemini` (the run name) means the gemini-cli entry.
+  if (flags.agents && flags.agents.length > 0) return flags.agents.map(installAgentKey);
   return ALL_AGENTS();
 }
 
@@ -70,7 +71,7 @@ export async function cmdAdd(args, flags) {
     return 1;
   }
 
-  const agents = flags.agents || [];
+  const agents = (flags.agents || []).map(installAgentKey);
   if (agents.length === 0) {
     error("at least one -a <agent> is required");
     return 1;
