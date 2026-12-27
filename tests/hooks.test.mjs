@@ -291,7 +291,11 @@ process.stdin.on("end", () => {
 })
 `;
 
-describe("Hooks: pre_tool_use runtime behavior (generated plugin executed)", () => {
+const STRIP_TYPES_ONLY = process.allowedNodeEnvironmentFlags.has("--experimental-strip-types")
+  ? {}
+  : { skip: "runtime plugin execution requires --experimental-strip-types (Node >= 22.6)" };
+
+describe("Hooks: pre_tool_use runtime behavior (generated plugin executed)", STRIP_TYPES_ONLY, () => {
   const OC_CONFIG = {
     canonical_to_native: { pre_tool_use: "tool.execute.before" },
     format: "ts-plugin",
