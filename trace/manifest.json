@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "run_id": "505c9a9d",
+  "workflow_id": "factory",
+  "issue_ref": null,
+  "repository": {
+    "remote": "https://github.com/tikalk/adlc-cli.git",
+    "branch": "fix/gemini-agent-alias",
+    "run_start_sha": "9682bb77faf250d1f18cc9b0c52adc8f61c1d93a",
+    "head_sha": "9682bb77faf250d1f18cc9b0c52adc8f61c1d93a"
+  },
+  "agent": {
+    "id": null,
+    "session_id": null,
+    "parent_session_id": null
+  },
+  "model": {
+    "name": null,
+    "route": null
+  },
+  "container": {
+    "image_digest": null
+  },
+  "config": {
+    "skill_lock_hash": null,
+    "mcp_config_hash": null
+  },
+  "created_at": "2026-12-27T08:44:44.084Z",
+  "updated_at": "2026-12-27T08:44:46.409Z",
+  "finished_at": "2026-12-27T08:44:46.426Z",
+  "outcome": "failed",
+  "gateway_cost": null,
+  "retention_class": "full",
+  "workload_class": "unknown",
+  "trace_pruned": false
+}
