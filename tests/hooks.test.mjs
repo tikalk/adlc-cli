@@ -414,6 +414,37 @@ describe("Hooks: pre_tool_use runtime behavior (generated plugin executed)", () 
     }
   });
 
+  it("V2 enforce fails closed on malformed non-empty stdout when unattended", async () => {
+    const dir = await setupRuntimeProject("enforce");
+    try {
+      const r = runHarness(dir, "v2", WRITE_EVENT, {
+        STUB_VERDICT: "SyntaxError: corrupt guard output",
+        STUB_EXIT: "1",
+        ADLC_RUN_ID: "run-123",
+      });
+      assert.equal(r.status, 0);
+      assert.match(r.out, /^THREW:memory-guard deny \[guard-unreachable\]/);
+      assert.match(r.err, /no verdict from guard \(fail-closed unattended\)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("V2 enforce fails open with warning on malformed non-empty stdout when attended", async () => {
+    const dir = await setupRuntimeProject("enforce");
+    try {
+      const r = runHarness(dir, "v2", WRITE_EVENT, {
+        STUB_VERDICT: "SyntaxError: corrupt guard output",
+        STUB_EXIT: "1",
+      });
+      assert.equal(r.status, 0);
+      assert.equal(r.out, "RESULT:allowed");
+      assert.match(r.err, /no verdict from guard \(fail-open attended\)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("V2 payload flattens to the dispatcher contract and normalizes V2 tool ids", async () => {
     const dir = await setupRuntimeProject("enforce");
     try {

@@ -431,29 +431,38 @@ function _guardOut(ctx: any, e?: any): string {
   return captured.trim()
 }
 
-// Parse a verdict line into its decision parts. A missing/malformed verdict
-// is not a deny — the guard contract is exactly one verdict line, so
-// anything else is an infra failure (see _guardAct's no-verdict branch).
-function _guardDeny(out: string): { deny: boolean; record: string; reason: string } {
-  const m = out.match(/"decision"\\s*:\\s*"(\\w+)"/)
-  if (!m || m[1] !== "deny") return { deny: false, record: "", reason: "" }
-  let record = "", reason = ""
-  try { const v = JSON.parse(out); record = v.record || ""; reason = v.reason || "" } catch {}
-  return { deny: true, record, reason }
+// Parse a verdict line into its decision parts. The guard contract is
+// exactly one JSON verdict line ({decision: "allow"|"warn"|"deny", ...});
+// missing or malformed non-deny output is an infra failure (valid: false —
+// handled by _guardAct's no-verdict branch).
+function _guardDeny(out: string): { valid: boolean; deny: boolean; record: string; reason: string } {
+  const trimmed = out.trim()
+  if (!trimmed) return { valid: false, deny: false, record: "", reason: "" }
+  try {
+    const v = JSON.parse(trimmed)
+    if (v && typeof v === "object" && (v.decision === "allow" || v.decision === "warn" || v.decision === "deny")) {
+      return { valid: true, deny: v.decision === "deny", record: v.record || "", reason: v.reason || "" }
+    }
+  } catch {}
+  if (/"decision"\\s*:\\s*"deny"/.test(trimmed)) {
+    return { valid: true, deny: true, record: "", reason: "" }
+  }
+  return { valid: false, deny: false, record: "", reason: "" }
 }
 
 // Mode-aware verdict action shared by the V1/V2 pre_tool_use handlers.
 // enforce: deny verdicts throw — opencode converts a tool-hook throw into a
 // Tool.Error and the call never executes. log-only: denials surface on
-// stderr and never block (fail-open rollout default). A run with NO verdict
-// (dispatcher crash/timeout) is fail-open attended and fail-closed
-// unattended (ADLC_RUN_ID set) — mirroring the guard script's own contract.
+// stderr and never block (fail-open rollout default). A run with NO valid
+// verdict (dispatcher crash/timeout/corrupt output) is fail-open attended
+// and fail-closed unattended (ADLC_RUN_ID set) — mirroring the guard
+// script's own contract.
 ${anyEnforce ? `function _guardAct(out: string, isEnforce: boolean, hookLabel: string): void {
   const d = _guardDeny(out)
   if (d.deny && isEnforce) {
     throw new Error("memory-guard deny" + (d.record ? \` [\${d.record}]\` : "") + (d.reason ? \`: \${d.reason}\` : ""))
   }
-  if (!out) {
+  if (!d.valid) {
     console.error("adlc " + hookLabel + " hook failed: no verdict from guard (fail-" + (process.env.ADLC_RUN_ID ? "closed unattended" : "open attended") + ")")
     if (isEnforce && process.env.ADLC_RUN_ID) {
       throw new Error("memory-guard deny [guard-unreachable]: policy guard returned no verdict while unattended (ADLC_RUN_ID set)")
@@ -466,7 +475,7 @@ ${anyEnforce ? `function _guardAct(out: string, isEnforce: boolean, hookLabel: s
   // Log-only rollout: nothing ever blocks — the enforce branches are
   // generated only when a pre_tool_use handler runs in enforce mode.
   if (d.deny) console.error("adlc policy denial (log-only):", out)
-  else if (!out) console.error("adlc " + hookLabel + " hook failed: no verdict from guard (fail-" + (process.env.ADLC_RUN_ID ? "closed unattended" : "open attended") + ")")
+  else if (!d.valid) console.error("adlc " + hookLabel + " hook failed: no verdict from guard (fail-" + (process.env.ADLC_RUN_ID ? "closed unattended" : "open attended") + ")")
 }`}
 
 // Drain the pending nudge into the last user message (V1 shape). Called at
