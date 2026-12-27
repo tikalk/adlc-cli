@@ -4,8 +4,9 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const CLI = new URL("../bin/adlc-cli.mjs", import.meta.url).pathname;
+const CLI = fileURLToPath(new URL("../bin/adlc-cli.mjs", import.meta.url));
 
 function git(args, cwd, input) {
   return execFileSync("git", args, { cwd, input, encoding: "utf-8" });
