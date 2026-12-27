@@ -1027,6 +1027,7 @@ test("G2: recordArtifact validates storage scheme", () => {
       producing_event: "step_completed",
     });
   }, /artifact storage must be one of/);
+});
 
 test("G1: shell step does not write session.jsonl even after an agent session", async () => {
   const { captureStepTranscript } = await import("../src/workflow/steps/agent.mjs");
@@ -1062,12 +1063,16 @@ test("G1: dumpAgentSession reads the 1.x store schema (opencode-ai@1.18.16) and 
   }
   // 1.x store (the factory image pins opencode-ai@1.18.16): session/message/
   // part tables, role inside message.data, assistant text in part.data.
+  // 1.18.16 ALSO creates session_message (migration 20260427172553) but never
+  // writes it for `opencode run` messages (PR #132 re-review of e395f7de) —
+  // so a correct probe must not treat its existence as "this is a 2.x store".
   const db1x = join(tmpdir(), `test-opencode-1x-${Date.now()}.db`);
   const root = "/fake/project";
   const nowMs = Date.now();
   execFileSync("sqlite3", [db1x, `CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL, time_created INTEGER NOT NULL);
 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
 CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE session_message (session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL);
 INSERT INTO session VALUES ('sess-1x', '${root.replace(/'/g, "''")}', ${nowMs});
 INSERT INTO message VALUES ('m1', 'sess-1x', '{"id":"m1","role":"user"}', ${nowMs});
 INSERT INTO message VALUES ('m2', 'sess-1x', '{"id":"m2","role":"assistant"}', ${nowMs});
@@ -1173,5 +1178,41 @@ test("G1: dumpAgentSession falls back to directory-scoped session when sessionId
   } finally {
     try { rmSync(tmpDb); } catch {}
   }
-
 });
+
+test("G1: directory fallback picks the freshest session across session and session_v2 (PR #132 re-review item 3)", async (t) => {
+  const { dumpAgentSession } = await import("../src/workflow/trace.mjs");
+  try {
+    execFileSync("sqlite3", [":memory:", "SELECT 1"], { encoding: "utf-8" });
+  } catch {
+    t.skip("sqlite3 not available on this platform");
+    return;
+  }
+  // A 2.x store migrated from 1.x can carry BOTH tables: session_v2 holds
+  // only stale pre-migration rows while fresh sessions (this run's session
+  // included) live in session. Preferring session_v2 blindly resolves the
+  // wrong (stale) session id (PR #132 re-review item 3).
+  const tmpDb = join(tmpdir(), `test-fallback-stale-${Date.now()}.db`);
+  const projectRoot = "/fake/project";
+  const nowMs = Date.now();
+  const staleMs = nowMs - 3 * 60 * 60 * 1000; // 3h old, inside the 24h window
+  execFileSync("sqlite3", [tmpDb, `CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL, time_created INTEGER NOT NULL);
+INSERT INTO session_v2 VALUES ('stale-sess', '${projectRoot.replace(/'/g, "''")}', ${staleMs});
+INSERT INTO session VALUES ('fresh-sess', '${projectRoot.replace(/'/g, "''")}', ${nowMs});`]);
+  try {
+    const calls = [];
+    await dumpAgentSession(null, {
+      projectRoot,
+      dbPath: tmpDb,
+      query: async (dbPath, sessionId) => {
+        calls.push(sessionId);
+        return [{ type: "assistant", content: [{ type: "text", text: "fresh" }] }];
+      },
+    });
+    assert.deepEqual(calls, ["fresh-sess"], "must resolve the freshest session, not prefer session_v2");
+  } finally {
+    try { rmSync(tmpDb); } catch {}
+  }
+});
+
