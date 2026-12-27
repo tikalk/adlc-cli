@@ -1,0 +1,4 @@
+{"event":"step_started","step_id":"preflight","type":"shell","timestamp":"2026-12-27T21:00:46.518Z"}
+{"event":"step_completed","step_id":"preflight","status":"failed","timestamp":"2026-12-27T21:00:46.563Z"}
+{"event":"step_failed","step_id":"preflight","error":"Shell command exited with code 1. stderr: 'missing' is not recognized as an internal or external command,\r\noperable program or batch file.","timestamp":"2026-12-27T21:00:46.566Z"}
+{"event":"workflow_finished","status":"failed","timestamp":"2026-12-27T21:00:46.569Z"}
