@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -227,6 +228,241 @@ describe("Hooks: pre_tool_use mode (log-only | enforce)", () => {
       // log-only: denial surfaced on stderr, never thrown (non-blocking).
       assert.match(content, /log-only/);
       assert.doesNotMatch(content, /memory-guard deny/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ── Layer 5: pre_tool_use runtime behavior (generated plugin executed) ──
+//
+// Content regexes (above) once passed while the generated enforce flow was
+// broken end to end: the guard exits 1 on deny with its verdict on stdout,
+// execFileSync captured that stdout on the error, and the handler never saw
+// a verdict. These tests execute the generated plugin (Node type stripping)
+// against a stub dispatcher that reproduces the guard's exit/stdout contract,
+// so blocking behavior is proven, not asserted from source text.
+
+// Harness: loads the generated plugin, registers its hooks against a fake V2
+// setup context (or invokes the V1 server() hooks), fires one tool event, and
+// reports RESULT:allowed (hook resolved) or THREW:<message> (hook threw —
+// opencode converts a tool-hook throw into a Tool.Error and blocks the call).
+const HARNESS = `import { pathToFileURL } from "node:url"
+import { join } from "node:path"
+
+const [, , shape, eventJson] = process.argv
+const mod = await import(pathToFileURL(join(process.cwd(), ".opencode/plugins/adlc-skills-hooks.ts")).href)
+const event = JSON.parse(eventJson || "{}")
+const captured = { tool: {}, session: {} }
+const registration = { dispose: async () => {} }
+
+if (shape === "v2") {
+  const ctx = {
+    location: { directory: process.cwd() },
+    app: { version: "2.6.1" },
+    session: { hook: async (name, cb) => { captured.session[name] = cb; return registration } },
+    tool: { hook: async (name, cb) => { captured.tool[name] = cb; return registration } },
+    event: { subscribe: () => (async function* () {})() },
+  }
+  await mod.default.setup(ctx)
+  const cb = captured.tool["execute.before"]
+  if (!cb) { console.log("NOCB"); process.exit(3) }
+  try { await cb(event); console.log("RESULT:allowed") }
+  catch (e) { console.log("THREW:" + e.message) }
+} else {
+  const hooks = await mod.default.server({ directory: process.cwd() })
+  const cb = hooks["tool.execute.before"]
+  if (!cb) { console.log("NOCB"); process.exit(3) }
+  try { await cb(event, { system: [] }); console.log("RESULT:allowed") }
+  catch (e) { console.log("THREW:" + e.message) }
+}
+`;
+
+// Stub dispatcher reproducing the guard CLI's contract (memory-guard.sh):
+// verdict line on stdout, exit 0 allow/warn, exit 1 deny, infra failure =
+// non-zero with no stdout. Behavior is selected through the environment.
+const STUB_DISPATCHER = `import { writeFileSync } from "node:fs"
+let input = ""
+process.stdin.on("data", (d) => { input += d })
+process.stdin.on("end", () => {
+  if (process.env.STUB_RECORD) writeFileSync(process.env.STUB_RECORD, input)
+  if (process.env.STUB_VERDICT) process.stdout.write(process.env.STUB_VERDICT + "\\n")
+  process.exit(Number(process.env.STUB_EXIT || "0"))
+})
+`;
+
+describe("Hooks: pre_tool_use runtime behavior (generated plugin executed)", () => {
+  const OC_CONFIG = {
+    canonical_to_native: { pre_tool_use: "tool.execute.before" },
+    format: "ts-plugin",
+  };
+  const DENY = JSON.stringify({
+    decision: "deny",
+    reason: "policy clause",
+    record: "policies/memory-guard.yml",
+  });
+  const ALLOW = JSON.stringify({ decision: "allow", reason: "", record: "" });
+  const WRITE_EVENT = {
+    tool: "write",
+    input: { filePath: "docs/adlc/memory/policies/memory-guard.yml" },
+  };
+
+  async function setupRuntimeProject(mode) {
+    const dir = mkdtempSync(join(tmpdir(), "adlc-guard-runtime-"));
+    const resolved = resolveHooks(
+      { hooks: { pre_tool_use: [{ skill: "memory-guard", timeout: 10, mode }] } },
+      OC_CONFIG,
+    );
+    await installHooks("opencode", dir, resolved, null);
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module" }));
+    mkdirSync(join(dir, ".agents"), { recursive: true });
+    writeFileSync(join(dir, ".agents", "dispatcher.mjs"), STUB_DISPATCHER);
+    mkdirSync(join(dir, "node_modules", "@opencode", "plugin"), { recursive: true });
+    writeFileSync(
+      join(dir, "node_modules", "@opencode", "plugin", "package.json"),
+      JSON.stringify({ name: "@opencode/plugin", version: "0.0.0", type: "module", main: "index.mjs" }),
+    );
+    writeFileSync(
+      join(dir, "node_modules", "@opencode", "plugin", "index.mjs"),
+      "export const Plugin = { define: (d) => d }\n",
+    );
+    writeFileSync(join(dir, "harness.mjs"), HARNESS);
+    return dir;
+  }
+
+  function runHarness(dir, shape, event, env = {}) {
+    const childEnv = { ...process.env, ...env };
+    // Attendance must be explicit per scenario: the harness process must not
+    // inherit an ADLC_RUN_ID from the surrounding agent session.
+    if (!("ADLC_RUN_ID" in env)) delete childEnv.ADLC_RUN_ID;
+    const res = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", join(dir, "harness.mjs"), shape, JSON.stringify(event)],
+      { cwd: dir, env: childEnv, encoding: "utf-8" },
+    );
+    return { status: res.status, out: (res.stdout || "").trim(), err: (res.stderr || "") };
+  }
+
+  it("V2 enforce blocks on a deny verdict delivered via exit-1 stdout", async () => {
+    const dir = await setupRuntimeProject("enforce");
+    try {
+      const r = runHarness(dir, "v2", WRITE_EVENT, { STUB_VERDICT: DENY, STUB_EXIT: "1" });
+      assert.equal(r.status, 0);
+      // Deny verdict throws (message carries record + reason), blocking the
+      // tool call — this is the regression for the lost-stdout defect.
+      assert.match(r.out, /^THREW:memory-guard deny \[policies\/memory-guard\.yml\]: policy clause/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("V2 enforce allows on an allow verdict", async () => {
+    const dir = await setupRuntimeProject("enforce");
+    try {
+      const r = runHarness(dir, "v2", WRITE_EVENT, { STUB_VERDICT: ALLOW, STUB_EXIT: "0" });
+      assert.equal(r.status, 0);
+      assert.equal(r.out, "RESULT:allowed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("V2 enforce treats a deny verdict on exit-0 stdout as blocking too", async () => {
+    const dir = await setupRuntimeProject("enforce");
+    try {
+      const r = runHarness(dir, "v2", WRITE_EVENT, { STUB_VERDICT: DENY, STUB_EXIT: "0" });
+      assert.equal(r.status, 0);
+      assert.match(r.out, /^THREW:memory-guard deny/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("V2 log-only surfaces a deny on stderr without blocking", async () => {
+    const dir = await setupRuntimeProject("log-only");
+    try {
+      const r = runHarness(dir, "v2", WRITE_EVENT, { STUB_VERDICT: DENY, STUB_EXIT: "1" });
+      assert.equal(r.status, 0);
+      assert.equal(r.out, "RESULT:allowed");
+      assert.match(r.err, /policy denial \(log-only\)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("V2 enforce fails open on no verdict when attended", async () => {
+    const dir = await setupRuntimeProject("enforce");
+    try {
+      const r = runHarness(dir, "v2", WRITE_EVENT, { STUB_EXIT: "1" });
+      assert.equal(r.status, 0);
+      assert.equal(r.out, "RESULT:allowed");
+      assert.match(r.err, /no verdict from guard \(fail-open attended\)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("V2 enforce fails closed on no verdict when unattended", async () => {
+    const dir = await setupRuntimeProject("enforce");
+    try {
+      const r = runHarness(dir, "v2", WRITE_EVENT, { STUB_EXIT: "1", ADLC_RUN_ID: "run-123" });
+      assert.equal(r.status, 0);
+      assert.match(r.out, /^THREW:memory-guard deny \[guard-unreachable\]/);
+      assert.match(r.err, /fail-closed unattended/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("V2 payload flattens to the dispatcher contract and normalizes V2 tool ids", async () => {
+    const dir = await setupRuntimeProject("enforce");
+    try {
+      const recordPath = join(dir, "payload.json");
+      // opencode v2 names the shell tool "shell" and holds the command in
+      // event.input — the payload must arrive as {tool:"bash", command, ...}.
+      const r = runHarness(
+        dir,
+        "v2",
+        { tool: "shell", input: { command: "cat .env" } },
+        { STUB_VERDICT: ALLOW, STUB_EXIT: "0", STUB_RECORD: recordPath },
+      );
+      assert.equal(r.status, 0);
+      assert.deepEqual(JSON.parse(readFileSync(recordPath, "utf-8")), {
+        tool: "bash",
+        path: "",
+        command: "cat .env",
+        attended: true,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("V1 enforce blocks on a deny verdict delivered via exit-1 stdout", async () => {
+    const dir = await setupRuntimeProject("enforce");
+    try {
+      const r = runHarness(dir, "v1", WRITE_EVENT, { STUB_VERDICT: DENY, STUB_EXIT: "1" });
+      assert.equal(r.status, 0);
+      assert.match(r.out, /^THREW:memory-guard deny \[policies\/memory-guard\.yml\]: policy clause/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("V1 payload recovers the tool from nested input shapes", async () => {
+    const dir = await setupRuntimeProject("enforce");
+    try {
+      const recordPath = join(dir, "payload.json");
+      const r = runHarness(
+        dir,
+        "v1",
+        { tool: { tool: "shell", arguments: { filePath: "/a/b" } } },
+        { STUB_VERDICT: ALLOW, STUB_EXIT: "0", STUB_RECORD: recordPath },
+      );
+      assert.equal(r.status, 0);
+      const payload = JSON.parse(readFileSync(recordPath, "utf-8"));
+      assert.equal(payload.tool, "bash");
+      assert.equal(payload.path, "/a/b");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
