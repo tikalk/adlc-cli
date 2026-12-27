@@ -48,3 +48,17 @@ test("the skills command converts -a gemini to gemini-cli where it builds its ag
   assert.match(src, /flags\.agents\.map\(installAgentKey\)/);
   assert.match(src, /\(flags\.agents \|\| \[\]\)\.map\(installAgentKey\)/);
 });
+
+test("a per-agent step setting keyed by either Gemini name applies to both", async () => {
+  const { resolveAgentSetting } = await import("../src/workflow/steps/agent.mjs");
+  // Before the aliases, `gemini-cli` could not run at all; now it runs, so a
+  // map keyed `gemini` (e.g. a read-only plan mode) must not fall through to
+  // a laxer default for it -- and the other way round.
+  assert.equal(resolveAgentSetting({ gemini: "plan", default: "build" }, null, "gemini-cli"), "plan");
+  assert.equal(resolveAgentSetting({ "gemini-cli": "plan", default: "build" }, null, "gemini"), "plan");
+  // An exact key still wins, and other agents are unchanged.
+  assert.equal(resolveAgentSetting({ gemini: "a", "gemini-cli": "b" }, null, "gemini-cli"), "b");
+  assert.equal(resolveAgentSetting({ opencode: "plan", default: "build" }, null, "claude-code"), "build");
+  // Only own keys count: "constructor" is not a setting.
+  assert.equal(resolveAgentSetting({ default: "build" }, null, "constructor"), "build");
+});

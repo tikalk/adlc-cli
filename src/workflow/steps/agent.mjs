@@ -8,7 +8,7 @@ import { gatePayloadsDir } from "../gate-payload.mjs";
 import { StepBase, StepResult, StepStatus, typeName } from "../base.mjs";
 import { evaluateExpression } from "../expressions.mjs";
 import { runTask } from "../../run.mjs";
-import { getRunProfile } from "../../registry.mjs";
+import { getRunProfile, installAgentKey, runAgentKey } from "../../registry.mjs";
 import { readAgent } from "../../utils/init-options.mjs";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -85,8 +85,15 @@ export function resolveAgentSetting(stepValue, workflowDefault, agentKey, envOve
     if (val === null || val === undefined) return null;
     if (typeof val === "string") return val;
     if (typeof val === "object" && !Array.isArray(val)) {
-      if (agentKey && agentKey in val) return val[agentKey];
-      if ("default" in val) return val.default;
+      // The exact name first, then its alias (gemini <-> gemini-cli): both
+      // names now run, so a map keyed by either must apply to both instead of
+      // falling through to a laxer default.
+      if (agentKey) {
+        for (const key of [agentKey, runAgentKey(agentKey), installAgentKey(agentKey)]) {
+          if (Object.hasOwn(val, key)) return val[key];
+        }
+      }
+      if (Object.hasOwn(val, "default")) return val.default;
     }
     return null;
   };
