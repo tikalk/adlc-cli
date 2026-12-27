@@ -15,11 +15,31 @@ const TOKEN_PATTERNS = [
   /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
 ];
 
+// An auth header up to the first character of its value, with a known scheme kept.
+export const AUTH_HEADER =
+  /\b(authorization|private-token|x-api-key)([ \t]*[:=](?:[ \t]*\r?\n)?[ \t]*)((?:bearer|basic|token|bot|digest|negotiate|apikey|key)[ \t]+)?(?=\S)/gi;
+
+/** userinfo in URLs: https://user:token@host → https://***@host */
+export function redactUrlUserinfo(text) {
+  return text.replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/@]+@/gi, "$1***@");
+}
+
+/** Masks well-known token formats and the values of secret-named env vars. */
+export function tokenRedactor(env = process.env) {
+  const values = Object.entries(env)
+    .filter(([name, value]) => value && value.length >= 8 && SECRET_ENV_NAME.test(name))
+    .map(([, value]) => value);
+  return (text) => {
+    let out = text;
+    for (const re of TOKEN_PATTERNS) out = out.replace(re, "***");
+    for (const value of values) out = out.split(value).join("***");
+    return out;
+  };
+}
+
 /** Mask credentials in text bound for logs, notifiers or persisted run state. */
 export function redactSecrets(text, env = process.env) {
-  let out = text
-    // userinfo in URLs: https://user:token@host → https://***@host
-    .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/@]+@/gi, "$1***@")
+  const out = redactUrlUserinfo(text)
     // Authorization-style headers and key=value pairs: everything after the
     // separator to the end of the line is masked, keeping only a known auth
     // scheme. Multi-parameter schemes (AWS SigV4, Digest) carry credentials
@@ -38,10 +58,5 @@ export function redactSecrets(text, env = process.env) {
         }
         return `${p1}${p2}${p3 ?? ""}***`;
       });
-  for (const re of TOKEN_PATTERNS) out = out.replace(re, "***");
-  for (const [name, value] of Object.entries(env)) {
-    if (!value || value.length < 8 || !SECRET_ENV_NAME.test(name)) continue;
-    out = out.split(value).join("***");
-  }
-  return out;
+  return tokenRedactor(env)(out);
 }

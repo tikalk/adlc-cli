@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Pushed run records stay valid JSON after redaction** (adlc-workspace#373) — masking an auth header (`Authorization`, `PRIVATE-TOKEN`, `X-Api-Key`) could swallow the closing quote and the keys after it in one-line JSON and JSONL, and a masked object key broke the file too. `.json` files and `.jsonl` lines are now redacted string by string, also inside JSON held in a string, so what parsed before still parses. Text after a secret is kept when the end of the secret is certain; otherwise the rest of the string is masked. Files with nothing to redact are pushed byte for byte, and content that does not parse keeps the text redaction.
+
 ## [2.18.0] - 2026-12-27
 
 ### Added
