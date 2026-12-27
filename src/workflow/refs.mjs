@@ -9,6 +9,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { err } from "../ui/index.mjs";
 import { redactSecrets } from "./redact.mjs";
+import { redactJson, redactJsonl } from "./redact-json.mjs";
 
 // Machine-local run-dir files never cross machines (ADR-477):
 //   lease.json  — liveness claim with hostname/pid/heartbeat
@@ -106,7 +107,8 @@ export function pushRunRef(projectRoot, runId, runDir) {
 
 // Redact secrets in every UTF-8 text file of the run dir, in place, before it
 // is hashed into the pushed ref (ADR-478 redact-on-park). Binary/non-UTF-8
-// files are left untouched. Returns the number of files rewritten.
+// files are left untouched. JSON and JSONL files are redacted string by string, so
+// they still parse afterwards (adlc-workspace#373). Returns the number of files rewritten.
 export function redactRunDir(runDir, env = process.env) {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let rewritten = 0;
@@ -130,7 +132,8 @@ export function redactRunDir(runDir, env = process.env) {
       } catch {
         continue; // not UTF-8 text
       }
-      const redacted = redactSecrets(text, env);
+      const redact = /\.json$/i.test(name) ? redactJson : /\.jsonl$/i.test(name) ? redactJsonl : redactSecrets;
+      const redacted = redact(text, env);
       if (redacted !== text) {
         writeFileSync(abs, redacted, "utf-8");
         rewritten += 1;
