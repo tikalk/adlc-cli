@@ -27,6 +27,9 @@ import {
   appendTraceEvent,
   recordArtifact,
   tracePaths,
+  truncateLog,
+  captureStepLog,
+  stepLogMaxBytes,
 } from "../src/workflow/trace.mjs";
 
 const temps = [];
@@ -846,4 +849,112 @@ test("redactSecrets stays linear on long letter runs", async () => {
   const t0 = Date.now();
   redactSecrets(big);
   assert.ok(Date.now() - t0 < 1000, "2MB single-letter redact under 1s");
+});
+
+
+// G2 — Run Logs in the Git Run Ref (#387)
+test("G2: truncateLog keeps head and tail lines with a marker", () => {
+  const shortText = "line 1\nline 2\nline 3";
+  const r1 = truncateLog(shortText, 1000);
+  assert.equal(r1.truncated, false);
+  assert.equal(r1.text, shortText);
+
+  // Big text over cap
+  const lines = [];
+  for (let i = 0; i < 1000; i++) {
+    lines.push(`line ${i}: some log content that takes space`);
+  }
+  const bigText = lines.join("\n");
+  const maxBytes = 500;
+  const r2 = truncateLog(bigText, maxBytes);
+  assert.equal(r2.truncated, true);
+  assert.ok(r2.text.includes("---"));
+  assert.ok(r2.text.includes("bytes total"));
+  assert.ok(r2.text.startsWith("line 0:"));
+  assert.ok(r2.text.includes("line 999:"));
+  assert.ok(Buffer.byteLength(r2.text, "utf-8") <= maxBytes, "result stays within the byte cap");
+});
+
+test("G2: truncateLog cuts on UTF-8 boundaries for non-ASCII output", () => {
+  // Review finding PR#143 (oferk1): string.slice uses UTF-16 code units,
+  // byte offsets — multi-byte output lost its tail and broke the cap.
+  const head = "h".repeat(300);
+  const mid = "é".repeat(1000); // 2 bytes per char
+  const tail = "t".repeat(300);
+  const text = head + mid + tail;
+  const r = truncateLog(text, 500);
+  assert.equal(r.truncated, true);
+  assert.equal(r.originalSize, Buffer.byteLength(text, "utf-8"));
+  assert.ok(Buffer.byteLength(r.text, "utf-8") <= 500, "byte cap holds for multi-byte text");
+  assert.ok(r.text.startsWith(head.slice(0, 100)), "head kept");
+  assert.ok(r.text.endsWith("ttt"), "tail kept");
+  // Decode must not produce replacement chars (boundary split mid-codepoint)
+  assert.ok(!r.text.includes("\uFFFD"), "no replacement characters from split codepoints");
+
+  // Pure multi-byte / emoji log test to strictly enforce cap
+  const emojiText = "🔥".repeat(1000); // 4 bytes per emoji
+  const rEmoji = truncateLog(emojiText, 500);
+  assert.equal(rEmoji.truncated, true);
+  assert.ok(Buffer.byteLength(rEmoji.text, "utf-8") <= 500, "byte cap holds for 4-byte emoji text");
+  assert.ok(!rEmoji.text.includes("\uFFFD"), "no replacement characters in truncated emoji text");
+});
+
+test("G2: captureStepLog redacts secrets and indexes in artifacts.json", () => {
+  const { dir } = repo();
+  const rd = runDir(dir, "r-g2");
+  const secret = "glpat-secret1234567890abcdef";
+  const rawLog = `setup completed\ntoken=${secret}\nstep finished`;
+
+  const res = captureStepLog(rd, "step-1", rawLog);
+  assert.equal(res.ok, true);
+
+  // Check file exists and is redacted
+  const content = readFileSync(res.path, "utf-8");
+  assert.ok(!content.includes(secret));
+  assert.ok(content.includes("***"));
+
+  // Check artifacts.json
+  const arts = readJson(join(rd, "trace", "artifacts.json"));
+  assert.equal(arts.artifacts.length, 1);
+  const a = arts.artifacts[0];
+  assert.equal(a.path, "steps/step-1.log");
+  assert.equal(a.storage, "git-ref");
+  assert.equal(a.storage_uri, "git-ref://steps/step-1.log");
+  assert.equal(a.truncated, false);
+  assert.ok(a.content_sha256);
+});
+
+test("G2: recordArtifact validates storage scheme", () => {
+  const { dir } = repo();
+  const rd = runDir(dir, "r-g2-val");
+
+  // Valid storage schemes
+  for (const storage of ["git-ref", "s3", "unavailable"]) {
+    recordArtifact(rd, {
+      path: "test.txt",
+      media_type: "text/plain",
+      storage_uri: `${storage}://test.txt`,
+      storage,
+      size: 10,
+      content_sha256: "a".repeat(64),
+      retention_class: "transcript",
+      sensitivity: "redacted",
+      producing_event: "step_completed",
+    });
+  }
+
+  // Invalid storage scheme throws
+  assert.throws(() => {
+    recordArtifact(rd, {
+      path: "test.txt",
+      media_type: "text/plain",
+      storage_uri: "ftp://test.txt",
+      storage: "ftp",
+      size: 10,
+      content_sha256: "a".repeat(64),
+      retention_class: "transcript",
+      sensitivity: "redacted",
+      producing_event: "step_completed",
+    });
+  }, /artifact storage must be one of/);
 });
