@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.18.0] - 2026-12-27
+
+### Added
+
+- **`pre_tool_use` enforce mode** (#147) — a hook declared `mode: enforce` blocks the tool call when the dispatcher's verdict is `deny` (opencode: `tool.execute.before` throws with the reason). The default stays `log-only`, which only records verdicts; any other value falls back to `log-only`. The dispatcher now gets the call as JSON (`tool`, `path`, `command`, `attended`).
+- **Local runners settle the run at its end** (#148, adlc-workspace#467) — each bundled factory runner ends with a `settle` shell step that calls the factory-runbook skill's `settle-run.sh` once, after the run and its checks, never after a supervised `--plan` phase or a gate wait.
+
+### Fixed
+
+- **`gemini` and `gemini-cli` are aliases of each other** (#149) — the agent registry names Gemini `gemini-cli` and the run profiles name it `gemini`, but `workspace setup -a <agent>` uses one value for both its skill installs and its `commands:` / `goal` (`agent run`). A workspace with `commands:` could not be set up for Gemini with either name (`unknown agent "gemini"`, or `Unsupported agent for run: "gemini-cli"`). Both names now work on both sides, and a per-agent step setting (`model:` / `mode:`) keyed by either name applies to both.
+- **Settle step uses the sibling steps' `cmd.exe`-safe `node -e` form** (#148).
+
+### Docs
+
+- Workspace review policy sentence (#140, adlc-workspace#400).
+
 ## [2.17.1] - 2026-12-21
 
 ### Fixed
