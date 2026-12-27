@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "run_id": "acf21d89",
+  "workflow_id": "factory",
+  "issue_ref": null,
+  "repository": {
+    "remote": "git@github.com:tikalk/adlc-cli.git",
+    "branch": "feat/pre-tool-use-enforce",
+    "run_start_sha": "da4a600dccb56a015bc79928e93207f6d941eb6c",
+    "head_sha": "da4a600dccb56a015bc79928e93207f6d941eb6c"
+  },
+  "agent": {
+    "id": null,
+    "session_id": null,
+    "parent_session_id": null
+  },
+  "model": {
+    "name": null,
+    "route": null
+  },
+  "container": {
+    "image_digest": null
+  },
+  "config": {
+    "skill_lock_hash": null,
+    "mcp_config_hash": null
+  },
+  "created_at": "2026-12-27T18:32:08.796Z",
+  "updated_at": "2026-12-27T18:32:15.870Z",
+  "finished_at": "2026-12-27T18:32:15.877Z",
+  "outcome": "failed",
+  "gateway_cost": null,
+  "retention_class": "full",
+  "workload_class": "unknown",
+  "trace_pruned": false
+}
