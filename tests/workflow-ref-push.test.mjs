@@ -1,7 +1,7 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -124,5 +124,46 @@ describe("workflow ref push (#388)", () => {
     git(["remote", "set-url", "origin", "https://invalid.invalid/no.git"], remote.clone);
     const r = runPush(remote.clone, "run-soft");
     assert.equal(r.status, 0, `expected fail-soft exit 0, got ${r.status}: ${r.stderr}`);
+  });
+
+  it("union-merge skips remote traversal paths (PR #146 review guard)", () => {
+    // Restore origin URL in case a prior test (fail-soft) hijacked it.
+    git(["remote", "set-url", "origin", remote.bare], remote.clone);
+    seedRunDir(remote.clone, "run-traversal", { "steps/ok.log": "fine\n" });
+    assert.equal(runPush(remote.clone, "run-traversal").status, 0);
+    // Build a hostile ref on origin: a tree whose blob paths spell ".."
+    // (project-root escape) and a backslash segment (Windows escape).
+    const seed = join(remote.root, "hostile-seed");
+    git(["init", "--quiet", seed]);
+    git(["config", "user.email", "t@t"], seed);
+    git(["config", "user.name", "t"], seed);
+    mkdirSync(join(seed, "steps"), { recursive: true });
+    writeFileSync(join(seed, "steps", "evil.log"), "hostile\n");
+    git(["add", "."], seed);
+    git(["commit", "--quiet", "-m", "hostile"], seed);
+    const blob = git(["rev-parse", "HEAD:steps/evil.log"], seed).trim();
+    const binBlob = Buffer.from(blob, "hex");
+    const entry = (name) => Buffer.concat([
+      Buffer.from("100644 " + name + "\0", "utf-8"), binBlob,
+    ]);
+    const rawTree = Buffer.concat([entry("../../evil-escape.log"), entry("steps\\backslash.log")]);
+    const hostileTree = execFileSync("git", ["hash-object", "-t", "tree", "--stdin", "-w", "--literally"], {
+      cwd: seed, input: rawTree,
+    }).toString().trim();
+    const commit = git(["commit-tree", hostileTree, "-m", "hostile tree"], seed).trim();
+    git(["update-ref", "refs/factory-runs/run-traversal", commit], seed);
+    // Push the hostile ref directly to origin (remote.bare), replacing the
+    // legit ref this pod pushed a moment ago.
+    git(["push", "--quiet", "--force", remote.bare, "refs/factory-runs/run-traversal:refs/factory-runs/run-traversal"], seed);
+    // Run push with TMPDIR inside the clone so a traversal escapes into the
+    // clone root where we can detect it.
+    const tmpDir = join(remote.clone, "tmp");
+    mkdirSync(tmpDir, { recursive: true });
+    const r = runPush(remote.clone, "run-traversal", { TMPDIR: tmpDir });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(existsSync(join(remote.clone, "evil-escape.log")), false, ".. path must not escape into the project root");
+    assert.equal(existsSync(join(remote.clone, "steps\\backslash.log")), false, "backslash path must not escape");
+    // The legitimate local log survives the union-merge.
+    assert.match(refEntry(remote.bare, "run-traversal", "steps/ok.log"), /fine/, "legit log survives");
   });
 });

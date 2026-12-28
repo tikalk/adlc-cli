@@ -341,7 +341,10 @@ export function pushRunRefMerged(projectRoot, runId, runDir, { remote = "origin"
           if (!m) continue;
           const [, mode, type, sha, path] = m;
           if (type !== "blob") continue;
+          // ADR-393 §4 traversal guard: same as restoreRun.
+          if (path.split("/").includes("..") || path.includes("\\")) continue;
           const dst = join(staged.dir, path);
+          if (!resolve(dst).startsWith(resolve(staged.dir) + sep)) continue;
           if (existsSync(dst)) continue; // collision: local wins
           mkdirSync(dirname(dst), { recursive: true });
           const cat = spawnSync("git", ["cat-file", "blob", sha], { cwd: projectRoot, encoding: "buffer", maxBuffer: 16 * 1024 * 1024 });
