@@ -1,10 +1,21 @@
 # Changelog
 
-## [Unreleased]
+## [2.19.0] - 2026-12-28
+
+### Added
+
+- **Per-step log capture into the git run ref** (#143, adlc-workspace#387) — `captureStepLog()` writes redacted `steps/<step>.log` entries capped by `ADLC_STEP_LOG_MAX_BYTES` (default 5 MiB) with UTF-8 boundary-safe head+tail truncation, indexes `storage`/`truncated`/`original_size` in `recordArtifact()`, and fails soft (`unavailable`) without altering step or run exit status.
+- **`workflow ref push <run_id>` union-merge run-ref push** (#146, adlc-workspace#388) — `pushRunRefMerged()` lets the review lane push `refs/factory-runs/<run_id>` by staging a copy, capping `steps/*.log` with `stepLogMaxBytes()`/`truncateLog()`, redacting (`redactRunDir`), fetching and union-merging remote-only paths with a traversal guard (local pod wins collisions), then hashing and force-pushing. Push failures warn and exit 0 (fail-soft); a missing run dir or invalid run id exits 3 (`REF_PUSH_NO_RUN_DIR`).
 
 ### Fixed
 
-- **Pushed run records stay valid JSON after redaction** (adlc-workspace#373) — masking an auth header (`Authorization`, `PRIVATE-TOKEN`, `X-Api-Key`) could swallow the closing quote and the keys after it in one-line JSON and JSONL, and a masked object key broke the file too. `.json` files and `.jsonl` lines are now redacted string by string, also inside JSON held in a string, so what parsed before still parses. Text after a secret is kept when the end of the secret is certain; otherwise the rest of the string is masked. Files with nothing to redact are pushed byte for byte, and content that does not parse keeps the text redaction.
+- **`pre_tool_use` verdict recovery and fail-closed unattended enforcement** (#152) — recover exit-1 `deny` verdicts in V1 and V2 `pre_tool_use` handlers, isolate V1 `tool.execute.after` from `_guardAct`, fail closed on malformed non-empty guard stdout and non-zero exit with `allow`/`warn` when unattended, and skip the runtime TS plugin suite when `--experimental-strip-types` is unavailable (Node < 22.6).
+- **Pushed run records stay valid JSON after redaction** (#151, adlc-workspace#373) — masking an auth header (`Authorization`, `PRIVATE-TOKEN`, `X-Api-Key`) could swallow the closing quote and the keys after it in one-line JSON and JSONL, and a masked object key broke the file too. `.json` files and `.jsonl` lines are now redacted string by string, also inside JSON held in a string, so what parsed before still parses. Text after a secret is kept when the end of the secret is certain; otherwise the rest of the string is masked. Files with nothing to redact are pushed byte for byte, and content that does not parse keeps the text redaction.
+- **Shell step transcript capture and opencode session dump fallback** (#132, adlc-workspace#368, ADR-548) — capture the real `sessionID` from opencode JSONL stdout events (`run.mjs`) and pass it through `agent.mjs` to `captureStepTranscript()`; replace `resolveLatestSessionId()` with a directory-scoped 24-hour `resolveSessionByDirectory()` fallback; probe 1.x (`message` + `part`) before 2.x (`session_message`) store layouts and pick the freshest session across both tables; and pass `sessionId: null` from `shell.mjs` so shell steps never inherit a previous agent session's `session.jsonl`.
+
+### Docs
+
+- Child-repo PR review verdict sentence (#154, adlc-workspace#482, adlc-workspace#250).
 
 ## [2.18.0] - 2026-12-27
 
