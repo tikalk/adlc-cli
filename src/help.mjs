@@ -436,6 +436,7 @@ export function printWorkflowHelp() {
         ["resume <run_id>", "Resume a paused/failed run (gates re-prompt)"],
         ["park <run_id>", "Save a gate-paused run (+ --handle-file <json>) to refs/factory-runs/<run_id> on --remote (default origin)"],
         ["restore <run_id>", "Fetch refs/factory-runs/<run_id> from --remote into .adlc/workflows/runs/<run_id>/ (refuses an existing run dir or a different --issue-ref)"],
+        ["ref push <run_id>", "Push a run dir as refs/factory-runs/<run_id> with union-merge (#388, the review lane; fail-soft on push failure, exit 3 when the run dir is missing)"],
         ["board [--remote <name>]", "Pane of glass (ADR-476): all factory runs — local run dirs + remote refs/factory-runs/* fetched namespaced; --format json for machines; degrades to local-only on unreachable remote"],
         ["status [run_id]", "List all runs / show one run's step states"],
         ["validate <source>", "Validate a workflow definition"],
