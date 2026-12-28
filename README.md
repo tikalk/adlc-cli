@@ -94,6 +94,7 @@ provider path refuses `--dry-run` rather than provisioning a workspace just to
 preview it.
 
 Child-repo pull requests are reviewed under the adlc-workspace review policy (adlc-workspace#351).
+A child-repo pull request gets one review verdict per head commit (adlc-workspace#250).
 
 ### Provider transport (remote workspaces)
 
