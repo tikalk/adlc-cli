@@ -177,6 +177,10 @@ async function runNewTree({ command, args, flags }, argv) {
       return cmdTrigger([sub, ...rest], flags, triggerArgv);
     }
     case "factory": {
+      if (flags.help) {
+        printFactoryHelp();
+        return 0;
+      }
       const sub = args[0] ?? "help";
       const rest = args.slice(1);
       switch (sub) {
@@ -396,6 +400,8 @@ export function parseArgs(argv) {
       flags.since = arg.slice("--since=".length);
     } else if (arg === "-") {
       args.push(arg);
+    } else if (arg === "-h" || arg === "--help") {
+      flags.help = true;
     } else if (arg === "--no-color") {
       flags.noColor = true;
     } else if (arg === "--color") {

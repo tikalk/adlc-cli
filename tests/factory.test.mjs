@@ -40,6 +40,23 @@ test("factory help shows setup", async () => {
   assert.match(String(r.stdout ?? ""), /setup/);
 });
 
+for (const args of [
+  ["factory", "--help"],
+  ["factory", "-h"],
+  ["factory", "setup", "--help"],
+  ["factory", "setup", "-h"],
+  ["factory", "setup", "--provider", "bogus", "--help"],
+]) {
+  test(`${args.join(" ")} prints help and exits 0 without running agent`, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "adlc-test-"));
+    try {
+      const r = await exec(process.execPath, [BIN, ...args], { cwd: tmp });
+      assert.match(String(r.stdout ?? ""), /adlc-cli factory <command>/);
+      assert.match(String(r.stdout ?? ""), /--provider/);
+    } finally { rmSync(tmp, { recursive: true, force: true }); }
+  });
+}
+
 test("factory unknown subcommand exits 1 with usage", async () => {
   const r = await exec(process.execPath, [BIN, "factory", "bogus"]).catch((e) => e);
   assert.equal(r.code ?? r.exitCode, 1);
