@@ -553,16 +553,30 @@ function markTrimmed(runDir) {
   } catch {}
 }
 
-// Opencode session dump scoped by ADLC_AGENT_SESSION_ID (plan step seam):
+// Opencode session dump scoped by session ID (plan step seam):
 // rows come from the session store; only assistant texts are kept, via the
 // existing audit.mjs extractor. Fail-soft — any store error yields [].
-export async function dumpAgentSession(sessionId, { query = defaultSessionQuery, dbPath } = {}) {
-  if (!sessionId) return [];
+// When sessionId is null/empty or yields no rows, falls back to the latest
+// session in the same project directory (time-window query, ADR-session-
+// identity-resolution-for-opencode-transcript-dumps).
+export async function dumpAgentSession(sessionId, { projectRoot, query = defaultSessionQuery, dbPath } = {}) {
   let rows;
-  try {
-    rows = await query(dbPath, sessionId);
-  } catch {
-    return [];
+  if (sessionId) {
+    try {
+      rows = await query(dbPath, sessionId);
+    } catch {
+      rows = null;
+    }
+  }
+  // Fallback: if no rows and we know the project directory, query by directory
+  // + recent time window instead of trusting a global "latest".
+  if ((!rows || rows.length === 0) && projectRoot) {
+    try {
+      const fallbackId = resolveSessionByDirectory(dbPath, projectRoot);
+      if (fallbackId) rows = await query(dbPath, fallbackId);
+    } catch {
+      rows = null;
+    }
   }
   const out = [];
   for (const row of rows ?? []) {
@@ -571,13 +585,78 @@ export async function dumpAgentSession(sessionId, { query = defaultSessionQuery,
   return out;
 }
 
-// Default opencode sqlite lookup: session_message rows for one session id.
+// Query session_v2 by project directory, returning the most recent session id
+// in that directory within the last 5 minutes. Returns null when unreachable.
+function resolveSessionByDirectory(dbPath, projectRoot) {
+  const resolved =
+    dbPath ??
+    join(homedir() ?? "~", ".local", "share", "opencode", "opencode.db");
+  // Schema detection: opencode 2.x keeps sessions in session_v2; 1.x — the
+  // factory image pins opencode-ai@1.18.16 — keeps them in session. Both
+  // carry the same directory/time_created columns (PR #132 review). A store
+  // migrated from 1.x can carry both tables with session_v2 stale — pick the
+  // freshest row across whichever of the two exist (PR #132 re-review item 3).
+  const tables = opencodeTables(resolved);
+  const candidates = [tables.has("session_v2") && "session_v2", tables.has("session") && "session"].filter(Boolean);
+  if (candidates.length === 0) return null;
+  // Look back 24 hours so long-running plan/implement steps (often > 5 min)
+  // are still found. The directory scope already isolates this project;
+  // ordering by time_created DESC keeps the most recent session.
+  const sinceMs = Date.now() - 24 * 60 * 60 * 1000;
+  const esc = String(projectRoot).replace(/'/g, "''");
+  const union = candidates
+    .map((t) => `SELECT id, time_created FROM ${t} WHERE directory = '${esc}' AND time_created >= ${sinceMs}`)
+    .join(" UNION ALL ");
+  const sql = `SELECT id FROM (${union}) ORDER BY time_created DESC LIMIT 1`;
+  let raw;
+  try {
+    raw = execFileSync("sqlite3", [resolved, sql], { encoding: "utf-8" });
+  } catch {
+    return null;
+  }
+  const id = String(raw ?? "").trim();
+  return id || null;
+}
+
+// Table-name probe so the queries below can serve both opencode store
+// generations: 2.x stores assistant messages in session_message (type
+// column, seq ordering); 1.x — the factory image pins opencode-ai@1.18.16
+// — stores role inside message.data with assistant text in part.data
+// (PR #132 review).
+function opencodeTables(dbPath) {
+  let raw;
+  try {
+    raw = execFileSync("sqlite3", [dbPath, "SELECT name FROM sqlite_master WHERE type = 'table'"], { encoding: "utf-8" });
+  } catch {
+    return new Set();
+  }
+  return new Set(String(raw ?? "").trim().split("\n").map((s) => s.trim()).filter(Boolean));
+}
+
+// Default opencode sqlite lookup: assistant message rows for one session id.
 // dbPath defaults to the well-known local store location.
 function defaultSessionQuery(dbPath, sessionId) {
   const resolved =
     dbPath ??
     join(homedir() ?? "~", ".local", "share", "opencode", "opencode.db");
-  const sql = `SELECT data FROM session_message WHERE session_id = '${String(sessionId).replace(/'/g, "''")}' AND type = 'assistant' ORDER BY seq DESC LIMIT 4000`;
+  const esc = String(sessionId).replace(/'/g, "''");
+  const tables = opencodeTables(resolved);
+  let sql;
+  // Probe order matters: opencode 1.18.16 creates session_message (migration
+  // 20260427172553) but writes `opencode run` messages to message+part, so
+  // session_message's presence alone does not mean 2.x. 1.x is the only
+  // generation with message+part, so check it first (PR #132 re-review).
+  if (tables.has("message") && tables.has("part")) {
+    // 1.x store: assistant texts are part rows joined to assistant messages.
+    sql = `SELECT part.data AS data FROM part JOIN message ON part.message_id = message.id WHERE part.session_id = '${esc}' AND json_extract(message.data, '$.role') = 'assistant' AND json_extract(part.data, '$.type') = 'text' ORDER BY part.time_created DESC, part.id DESC LIMIT 4000`;
+  } else if (tables.has("session_message")) {
+    // 2.x store: assistant messages with a type column and seq ordering.
+    sql = `SELECT data FROM session_message WHERE session_id = '${esc}' AND type = 'assistant' ORDER BY seq DESC LIMIT 4000`;
+  } else if (tables.has("message")) {
+    sql = `SELECT data FROM message WHERE session_id = '${esc}' AND json_extract(data, '$.role') = 'assistant' ORDER BY time_created DESC, id DESC LIMIT 4000`;
+  } else {
+    return [];
+  }
   let raw;
   try {
     raw = execFileSync("sqlite3", ["-json", resolved, sql], { encoding: "utf-8" });
@@ -722,7 +801,6 @@ export async function recordStepTranscript(runDir, stepId, { stdout = "", sessio
       // Skip indexing empty session files (I1: no session id / other agents):
       // a 0-byte session.jsonl that never fired is not a transcript artifact.
       if (sessionText.length === 0) {
-        try { writeFileSync(paths.sessionJsonl, ""); } catch {}
         return { ok: true, skipped: true, reason: "empty-session" };
       }
       writeFileSync(paths.sessionJsonl, sessionText);
