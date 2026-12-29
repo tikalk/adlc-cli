@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "artifacts": [
+    {
+      "path": "steps/preflight.stdout.log",
+      "media_type": "text/plain",
+      "storage_uri": "git-ref://steps/preflight.stdout.log",
+      "storage": "git-ref",
+      "retention_class": "transcript",
+      "sensitivity": "redacted",
+      "producing_event": "step_completed",
+      "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0,
+      "created_at": "2026-12-29T22:19:43.289Z"
+    },
+    {
+      "path": "steps/preflight.log",
+      "media_type": "text/plain",
+      "storage_uri": "git-ref://steps/preflight.log",
+      "storage": "git-ref",
+      "size": 98,
+      "original_size": 98,
+      "truncated": false,
+      "content_sha256": "45ba5e92fba07b72b6b1b6168014b7e07170d8ccb33104724b609ba3ab876951",
+      "retention_class": "transcript",
+      "sensitivity": "redacted",
+      "producing_event": "step_completed",
+      "created_at": "2026-12-29T22:19:43.295Z"
+    }
+  ]
+}
