@@ -121,11 +121,24 @@ export class ShellStep extends StepBase {
         });
       }
       const err = proc.err;
-      const exitCode = err ? (err.code ?? 1) : 0;
+      const rawStderr = proc.stderr ?? "";
+      const errMsg = err ? redactSecrets(String(err.message), env) : "";
+      const isMaxBuffer = err?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+      const isSignalKill = Boolean(err?.signal) && err?.code === null;
+      const isSpawnError = Boolean(err) && !err.killed && !isMaxBuffer && !isSignalKill && typeof err.code !== "number";
+      const appendErrMsg = isMaxBuffer || isSignalKill || isSpawnError;
+      const exitCode = !err
+        ? 0
+        : isMaxBuffer || isSignalKill || isSpawnError
+          ? -1
+          : err.code;
+      const stderr = appendErrMsg
+        ? (rawStderr ? `${rawStderr}${rawStderr.endsWith("\n") ? "" : "\n"}${errMsg}` : errMsg)
+        : rawStderr;
       const output = {
-        exit_code: typeof exitCode === "number" ? exitCode : 1,
+        exit_code: exitCode,
         stdout: proc.stdout ?? "",
-        stderr: proc.stderr ?? (err ? redactSecrets(String(err.message), env) : ""),
+        stderr,
       };
       if (err && err.killed) {
         await emitStepTranscript(context, config, { stdout: output.stdout });
@@ -137,9 +150,12 @@ export class ShellStep extends StepBase {
       }
       if (err) {
         await emitStepTranscript(context, config, { stdout: output.stdout });
+        const error = appendErrMsg
+          ? `Shell command failed: ${errMsg}.${stderrTail(rawStderr, env)}`
+          : `Shell command exited with code ${output.exit_code}.${stderrTail(output.stderr, env)}`;
         return new StepResult({
           status: StepStatus.FAILED,
-          error: `Shell command exited with code ${output.exit_code}.${stderrTail(output.stderr, env)}`,
+          error,
           output,
         });
       }
@@ -381,7 +397,7 @@ function execAsync(cmd, opts) {
         return;
       }
       const err = new Error(`Command failed with ${code !== null ? `exit code ${code}` : `signal ${signal}`}`);
-      err.code = code ?? 1;
+      err.code = code ?? null;
       err.signal = signal;
       finish(err);
     });

@@ -172,7 +172,12 @@ function canonicalizeForJson(value, seen = new Set()) {
     }
     const sorted = {};
     for (const key of Object.keys(value).sort()) {
-      sorted[key] = canonicalizeForJson(value[key], seen);
+      Object.defineProperty(sorted, key, {
+        value: canonicalizeForJson(value[key], seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return sorted;
   } finally {
@@ -211,14 +216,35 @@ function applyFilterValue(name, value, hasArg, argValue, rawFilter) {
 
 // ── Operators & namespace helpers ───────────────────────────────────────
 
+const INT_STR_RE = /^[+-]?\d+$/;
+const FLOAT_STR_RE = /^[+-]?(\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d+[eE][+-]?\d+)$/;
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+function parseExactInteger(value) {
+  if (typeof value === "number" && Number.isSafeInteger(value)) {
+    return BigInt(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (INT_STR_RE.test(trimmed)) return BigInt(trimmed);
+  }
+  return null;
+}
+
 function coerceNumber(value) {
   // Never coerce booleans to numbers (upstream #5629).
   if (typeof value === "boolean") return value;
   if (typeof value === "string") {
     const trimmed = value.trim();
-    if (/^[+-]?\d+$/.test(trimmed)) return parseInt(trimmed, 10);
-    if (/^[+-]?(\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d+[eE][+-]?\d+)$/.test(trimmed)) {
-      return parseFloat(trimmed);
+    if (INT_STR_RE.test(trimmed)) {
+      const big = BigInt(trimmed);
+      if (big < MIN_SAFE_BIGINT || big > MAX_SAFE_BIGINT) return value;
+      return Number(big);
+    }
+    if (FLOAT_STR_RE.test(trimmed)) {
+      const parsed = parseFloat(trimmed);
+      return Number.isFinite(parsed) ? parsed : value;
     }
   }
   return value;
@@ -226,6 +252,10 @@ function coerceNumber(value) {
 
 function coerceNumericPair(left, right) {
   if (typeof left === "boolean" || typeof right === "boolean") return [left, right];
+  // Compare integer pairs via BigInt so >53-bit ID strings never collide.
+  const il = parseExactInteger(left);
+  const ir = parseExactInteger(right);
+  if (il !== null && ir !== null) return [il, ir];
   const cl = coerceNumber(left);
   const cr = coerceNumber(right);
   if (typeof cl === "number" && typeof cr === "number") return [cl, cr];

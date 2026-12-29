@@ -130,6 +130,21 @@ test("expressions: numeric-string ==/!= coercion without coercing booleans (#531
   assert.equal(evaluateExpression("{{ '10' >= 10 }}", {}), true);
 });
 
+test("expressions: >53-bit integer strings and overflowing exponent strings stay exact", () => {
+  assert.equal(evaluateExpression('{{ "9007199254740992" == "9007199254740993" }}', {}), false);
+  assert.equal(evaluateExpression('{{ "9007199254740993" == "9007199254740992" }}', {}), false);
+  assert.equal(evaluateExpression('{{ "9007199254740992" != "9007199254740993" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "9007199254740992" < "9007199254740993" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "9007199254740992" == "9007199254740992" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "9007199254740993" == 9007199254740992 }}', {}), false);
+  assert.equal(evaluateExpression('{{ "9007199254740992" in ["9007199254740993"] }}', {}), false);
+  assert.equal(evaluateExpression('{{ "1e500" == "1e600" }}', {}), false);
+  assert.equal(evaluateExpression('{{ "1e500" != "1e600" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "1e500" == "1e500" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "-1e500" == "-1e600" }}', {}), false);
+  assert.equal(evaluateExpression('{{ "9007199254740993" == "9007199254740992.0" }}', {}), false);
+});
+
 test("expressions: multi-arg filter calls rejected while list literal args work (#3893)", () => {
   assert.throws(() => evaluateExpression("{{ inputs.missing | default(1, 2) }}", { inputs: {} }), /unsupported form/);
   assert.throws(() => evaluateExpression("{{ inputs.tags | join(',', 'x') }}", { inputs: { tags: ["a"] } }), /unsupported form/);
@@ -157,6 +172,11 @@ test("expressions: upper, lower, split, length, and to_json filters (#4766, #563
   assert.equal(evaluateCondition("{{ '' | length }}", ctx), false);
   // Deterministic sorted keys, non-ASCII and emoji preserved verbatim.
   assert.equal(evaluateExpression("{{ inputs.obj | to_json }}", ctx), '{"a":1,"b":2,"emoji":"😀","uni":"שלום"}');
+  // Own __proto__ keys (e.g. from JSON.parse) are preserved instead of dropped.
+  assert.equal(
+    evaluateExpression("{{ inputs.raw | from_json | to_json }}", { inputs: { raw: '{"__proto__":{"a":1},"b":2}' } }),
+    '{"__proto__":{"a":1},"b":2}',
+  );
   // Lone UTF-16 surrogate escaped so output stays valid UTF-8 (#5637).
   assert.equal(evaluateExpression("{{ inputs.lone | to_json }}", ctx), '"\\ud800"');
   // Strict validation on new filters.
@@ -338,6 +358,44 @@ test("shell: timeout kills child process group on POSIX", { skip: process.platfo
       }
       assert.equal(alive, false, `grandchild PID ${pid} survived shell timeout`);
     }
+  } finally {
+    cleanup();
+  }
+});
+
+test("shell: maxBuffer overflow surfaces diagnostic in stderr and error", async () => {
+  const { dir, cleanup } = makeTmp();
+  try {
+    const result = await new ShellStep().execute(
+      {
+        id: "big",
+        run: `node -e "const buf=Buffer.alloc(1024*1024,65);let i=0;const w=()=>{while(i<11){i++;if(!process.stdout.write(buf)){process.stdout.once('drain',w);return;}}};w();"`,
+      },
+      new StepContext({ projectRoot: dir, runId: "buf01" }),
+    );
+    assert.equal(result.status, StepStatus.FAILED);
+    assert.equal(result.output.exit_code, -1);
+    assert.match(result.output.stderr, /maxBuffer/);
+    assert.match(result.error, /maxBuffer/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("shell: signal termination with empty stderr surfaces signal diagnostic", { skip: process.platform === "win32" }, async () => {
+  const { dir, cleanup } = makeTmp();
+  try {
+    const result = await new ShellStep().execute(
+      {
+        id: "sig",
+        run: "kill -TERM $$",
+      },
+      new StepContext({ projectRoot: dir, runId: "sig01" }),
+    );
+    assert.equal(result.status, StepStatus.FAILED);
+    assert.equal(result.output.exit_code, -1);
+    assert.match(result.output.stderr, /signal SIGTERM/);
+    assert.match(result.error, /signal SIGTERM/);
   } finally {
     cleanup();
   }
