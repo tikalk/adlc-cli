@@ -52,10 +52,57 @@ function buildCommandFromProfile(profile, prompt, { model, mode, requireApproval
     args.push("--allowedTools", profile.allowedTools.join(","));
   }
 
-  const env = { ...process.env };
+  // SECURITY: Do not pass credential env vars to the agent child (GL-364).
+  // The agent runs untrusted code; credentials should be brokered by the
+  // runtime, not inherited wholesale. Pass only standard shell vars and
+  // ADLC-controlled configuration.
+  const CREDENTIAL_PATTERNS = [
+    /^GITLAB_TOKEN/i,
+    /^GH_TOKEN/i,
+    /^GITHUB_TOKEN/i,
+    /^SLACK_BOT_TOKEN/i,
+    /^SLACK_USER_TOKEN/i,
+    /^LITELLM_API_KEY/i,
+    /^AWS_ACCESS_KEY_ID/i,
+    /^AWS_SECRET_ACCESS_KEY/i,
+    /^AZURE_/i,
+    /^GCP_/i,
+    /^PRIVATE_KEY/i,
+    /^SECRET/i,
+    /^PASSWORD/i,
+    /^TOKEN/i,
+  ];
+  // A provider model key is NOT stripped (PR #139 review, second round):
+  // it is the credential the launched agent itself logs in with — claude-code
+  // reads ANTHROPIC_API_KEY, goose/codex read OPENAI_API_KEY, gemini reads
+  // GOOGLE_API_KEY — and a factory review may run on any of those profiles.
+  // Stripping it only breaks the agent; it protects nothing, because the agent
+  // has to hold the key to work. Real isolation is a broker handing out
+  // short-lived, scoped credentials outside the agent's reach (follow-up
+  // task), not an env filter.
+  // The agent image's own configuration reads these (agentic-container:
+  // docker/opencode.jsonc model provider {env:LITELLM_*}, glab/gh tracker
+  // CLIs) — stripping them cuts the child off from the model and the
+  // tracker (PR #139 review).
+  const AGENT_ENV_KEEP = new Set([
+    "LITELLM_BASE_URL",
+    "LITELLM_API_KEY",
+    "GITLAB_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+  ]);
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    env[key] = value;
+  }
   if (profile.envVars) Object.assign(env, profile.envVars);
   // Strip AFTER the profile merge so neither the parent env nor a profile
-  // can smuggle a token in.
+  // can smuggle a token in — except the vars the agent config needs.
+  for (const key of Object.keys(env)) {
+    if (!AGENT_ENV_KEEP.has(key) && CREDENTIAL_PATTERNS.some((re) => re.test(key))) {
+      delete env[key];
+    }
+  }
   stripSlackEnv(env);
 
   return { cmd: profile.binary, args, env };
