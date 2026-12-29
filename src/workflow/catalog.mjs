@@ -133,6 +133,21 @@ function assertSafeId(id) {
   }
 }
 
+// Use lstatSync directly (never gated by existsSync) so dangling symlinks
+// are caught too.
+function assertNotSymlink(p, label) {
+  let stat;
+  try {
+    stat = lstatSync(p);
+  } catch (err) {
+    if (err?.code === "ENOENT") return;
+    throw err;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing to read/write ${label} at ${p}: target is a symlink`);
+  }
+}
+
 export class WorkflowRegistry {
   constructor(projectRoot, customPath = null) {
     this.projectRoot = resolve(projectRoot);
@@ -142,12 +157,7 @@ export class WorkflowRegistry {
   }
 
   _checkSymlink(p) {
-    if (existsSync(p)) {
-      const stat = lstatSync(p);
-      if (stat.isSymbolicLink()) {
-        throw new Error(`Refusing to read/write workflow registry at ${p}: target is a symlink`);
-      }
-    }
+    assertNotSymlink(p, "workflow registry");
   }
 
   _load() {
@@ -252,9 +262,13 @@ export async function installWorkflow(projectRoot, idOrUrl, options = {}) {
   }
 
   assertSafeId(workflowId);
-  const destDir = join(projectRoot, ".adlc", "workflows", workflowId);
+  const workflowsRoot = join(projectRoot, ".adlc", "workflows");
+  assertNotSymlink(workflowsRoot, "workflows directory");
+  const destDir = join(workflowsRoot, workflowId);
+  assertNotSymlink(destDir, "workflow directory");
   mkdirSync(destDir, { recursive: true });
   const destFile = join(destDir, "workflow.yml");
+  assertNotSymlink(destFile, "workflow file");
   writeFileSync(destFile, yamlContent, "utf-8");
 
   const registry = new WorkflowRegistry(projectRoot);

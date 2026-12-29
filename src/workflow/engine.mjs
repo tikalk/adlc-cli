@@ -47,6 +47,7 @@ const ID_PATTERN = /^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$/;
 const RUN_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
 
 const RECOGNIZED_REQUIRES_KEYS = ["speckit_version", "integrations"];
+const DISPATCH_SETTING_VALUE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 // -- Workflow Definition --------------------------------------------------
 
@@ -70,6 +71,8 @@ export class WorkflowDefinition {
     this.defaultIntegration = "integration" in workflow ? workflow.integration : undefined;
     this.defaultModel = "model" in workflow ? workflow.model : undefined;
     this.defaultMode = "mode" in workflow ? workflow.mode : undefined;
+    this.defaultReasoningEffort = "reasoning_effort" in workflow ? workflow.reasoning_effort : undefined;
+    this.defaultContextSize = "context_size" in workflow ? workflow.context_size : undefined;
     const rawDefaultOptions = "options" in workflow ? workflow.options : undefined;
     this.defaultOptions = rawDefaultOptions === null || rawDefaultOptions === undefined ? {} : rawDefaultOptions;
 
@@ -147,6 +150,32 @@ function dispatchDefaultErrors(definition) {
       `'workflow.mode' must be a string, mapping, or null, got ${typeName(definition.defaultMode)} ` +
       `(${repr(definition.defaultMode)}).`,
     );
+  }
+  for (const [field, val] of [
+    ["reasoning_effort", definition.defaultReasoningEffort],
+    ["context_size", definition.defaultContextSize],
+  ]) {
+    if (val === undefined || val === null || val === "") continue;
+    if (typeof val === "string") {
+      if (!val.includes("{{") && !DISPATCH_SETTING_VALUE.test(val)) {
+        errors.push(
+          `'workflow.${field}' must be an argv-safe token matching ${DISPATCH_SETTING_VALUE.source}, got ${repr(val)}.`,
+        );
+      }
+    } else if (typeof val === "object" && !Array.isArray(val)) {
+      for (const [agentKey, mapped] of Object.entries(val)) {
+        if (mapped === null || mapped === "") continue;
+        if (typeof mapped !== "string" || (!mapped.includes("{{") && !DISPATCH_SETTING_VALUE.test(mapped))) {
+          errors.push(
+            `'workflow.${field}.${agentKey}' must be an argv-safe token matching ${DISPATCH_SETTING_VALUE.source}, got ${repr(mapped)}.`,
+          );
+        }
+      }
+    } else {
+      errors.push(
+        `'workflow.${field}' must be a string, mapping, or null, got ${typeName(val)} (${repr(val)}).`,
+      );
+    }
   }
   if (typeof definition.defaultOptions !== "object" || definition.defaultOptions === null ||
       Array.isArray(definition.defaultOptions)) {
@@ -769,6 +798,11 @@ export class WorkflowEngine {
       if (envRunId) effectiveRunId = envRunId;
     }
 
+    // Validate inputs before creating run storage, acquiring a lease, or
+    // replacing any snapshot so bad startup inputs leave existing runs intact
+    // (upstream #5435).
+    const resolvedInputs = this.resolveInputs(definition, inputs ?? {});
+
     const state = new RunState({
       runId: effectiveRunId,
       workflowId: definition.id,
@@ -788,7 +822,6 @@ export class WorkflowEngine {
       writeFileSync(join(state.runsDir, "workflow.yml"), "# serialized from string source\n" + JSON.stringify(definition.data, null, 2));
     }
 
-    const resolvedInputs = this.resolveInputs(definition, inputs ?? {});
     state.inputs = resolvedInputs;
     const workflowDir = definition.sourcePath ? dirname(resolve(definition.sourcePath)) : null;
     state.workflowDir = workflowDir;
@@ -809,6 +842,8 @@ export class WorkflowEngine {
       defaultIntegration: definition.defaultIntegration ?? null,
       defaultModel: definition.defaultModel ?? null,
       defaultMode: definition.defaultMode ?? null,
+      defaultReasoningEffort: definition.defaultReasoningEffort ?? null,
+      defaultContextSize: definition.defaultContextSize ?? null,
       defaultOptions: definition.defaultOptions,
       projectRoot: String(this.projectRoot),
       runId: state.runId,
@@ -823,15 +858,17 @@ export class WorkflowEngine {
     } catch (exc) {
       if (this.interrupted) {
         state.status = RunStatus.PAUSED;
-        await state.appendLog({ event: "workflow_interrupted" });
+        // Persist state before writing log.jsonl so a failed log write never
+        // leaves the run stuck in `running` (upstream #5492).
         await state.save();
+        await state.appendLog({ event: "workflow_interrupted" });
         this.finishSession(state, lease);
         return state;
       }
       state.status = RunStatus.FAILED;
       state.error = String(exc?.message ?? exc);
-      await state.appendLog({ event: "workflow_failed", error: state.error });
       await state.save();
+      await state.appendLog({ event: "workflow_failed", error: state.error });
       this.finishSession(state, lease);
       throw markRunFailed(exc, state);
     }
@@ -839,8 +876,8 @@ export class WorkflowEngine {
     if (state.status === RunStatus.RUNNING) {
       state.status = RunStatus.COMPLETED;
     }
-    await state.appendLog({ event: "workflow_finished", status: state.status });
     await state.save();
+    await state.appendLog({ event: "workflow_finished", status: state.status });
     this.finishSession(state, lease);
     return state;
   }
@@ -920,6 +957,8 @@ export class WorkflowEngine {
       defaultIntegration: definition.defaultIntegration ?? null,
       defaultModel: definition.defaultModel ?? null,
       defaultMode: definition.defaultMode ?? null,
+      defaultReasoningEffort: definition.defaultReasoningEffort ?? null,
+      defaultContextSize: definition.defaultContextSize ?? null,
       defaultOptions: definition.defaultOptions,
       projectRoot: String(this.projectRoot),
       runId: state.runId,
@@ -958,15 +997,16 @@ export class WorkflowEngine {
     } catch (exc) {
       if (this.interrupted) {
         state.status = RunStatus.PAUSED;
-        await state.appendLog({ event: "workflow_interrupted" });
+        // Persist state before writing log.jsonl (upstream #5492).
         await state.save();
+        await state.appendLog({ event: "workflow_interrupted" });
         this.finishSession(state, lease);
         return state;
       }
       state.status = RunStatus.FAILED;
       state.error = String(exc?.message ?? exc);
-      await state.appendLog({ event: "resume_failed", error: state.error });
       await state.save();
+      await state.appendLog({ event: "resume_failed", error: state.error });
       this.finishSession(state, lease);
       throw markRunFailed(exc, state);
     }
@@ -974,8 +1014,8 @@ export class WorkflowEngine {
     if (state.status === RunStatus.RUNNING) {
       state.status = RunStatus.COMPLETED;
     }
-    await state.appendLog({ event: "workflow_finished", status: state.status });
     await state.save();
+    await state.appendLog({ event: "workflow_finished", status: state.status });
     this.finishSession(state, lease);
     return state;
   }
@@ -1464,11 +1504,34 @@ export class WorkflowEngine {
       if (typeof value === "boolean" || value === null || value === undefined) {
         throw new Error(`Input ${repr(name)} expected a number, got ${repr(value)}.`);
       }
-      const num = typeof value === "number" ? value : Number(value);
-      if (!Number.isFinite(num)) {
-        throw new Error(`Input ${repr(name)} expected a number, got ${repr(value)}.`);
+      if (typeof value === "string") {
+        const trimmed = value.trim();
+        if (trimmed === "") {
+          throw new Error(`Input ${repr(name)} expected a number, got ${repr(value)}.`);
+        }
+        // JS IEEE-754 numbers silently round integers outside ±(2^53 - 1),
+        // and BigInt cannot round-trip through JSON state.json/inputs.json.
+        // Fail closed instead of corrupting 64-bit IDs or timestamps (upstream #5027).
+        if (/^[+-]?\d+$/.test(trimmed)) {
+          const big = BigInt(trimmed);
+          if (big < BigInt(Number.MIN_SAFE_INTEGER) || big > BigInt(Number.MAX_SAFE_INTEGER)) {
+            throw new Error(
+              `Input ${repr(name)} integer ${repr(value)} exceeds JavaScript safe integer range (±${Number.MAX_SAFE_INTEGER}); use type: 'string' to keep it exact.`,
+            );
+          }
+          value = Number(big);
+        } else {
+          const num = Number(trimmed);
+          if (!Number.isFinite(num)) {
+            throw new Error(`Input ${repr(name)} expected a number, got ${repr(value)}.`);
+          }
+          value = num;
+        }
+      } else {
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+          throw new Error(`Input ${repr(name)} expected a number, got ${repr(value)}.`);
+        }
       }
-      value = num;
     } else if (inputType === "boolean") {
       if (typeof value === "string") {
         const lower = value.toLowerCase();

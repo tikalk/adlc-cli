@@ -2,11 +2,12 @@
 // (the LLM-executor librarian API, ADR-395).
 // Renamed from `factory` (ADR-390-amendment) — no deprecation alias.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   WorkflowEngine,
   WorkflowDefinition,
+  RunState,
   validateWorkflow,
   headlessGateErrors,
   RunStatus,
@@ -67,6 +68,8 @@ export async function cmdWorkflow(args, flags, rawArgv) {
       return cmdWorkflowStatus(rest);
     case "summary":
       return cmdWorkflowSummary(rest, rawArgv);
+    case "definition":
+      return cmdWorkflowDefinition(rest, rawArgv);
     case "validate":
       return cmdWorkflowValidate(rest, rawArgv);
     case "state":
@@ -742,6 +745,60 @@ function cmdWorkflowSummary(rest, rawArgv = []) {
   } else {
     console.log(summary.text);
   }
+  return 0;
+}
+
+// ── definition (upstream #4912) ──────────────────────────────────────────
+// Export the frozen workflow.yml stored with a run as JSON. Requires --json
+// (matches upstream `specify workflow definition`).
+
+function cmdWorkflowDefinition(rest, rawArgv = []) {
+  const wantsJson = (rawArgv ?? []).includes("--json") || rest.includes("--json");
+  if (!wantsJson) {
+    err(tint("adlc-cli workflow definition requires --json for now; text output is not yet implemented.", "gray"));
+    return 2;
+  }
+  const runId = rest.find((a) => !a.startsWith("-"));
+  if (!runId) {
+    error("run ID required");
+    err(tint("Usage: adlc-cli workflow definition <run_id> --json", "gray"));
+    return 1;
+  }
+  try {
+    RunState.validateRunId(runId);
+  } catch (exc) {
+    error(exc.message);
+    return 1;
+  }
+  const defPath = join(process.cwd(), RUNS_DIR, runId, "workflow.yml");
+  let stat;
+  try {
+    stat = lstatSync(defPath);
+  } catch (exc) {
+    if (exc?.code === "ENOENT") {
+      error(`Run '${runId}' has no persisted workflow definition at ${join(RUNS_DIR, runId, "workflow.yml")}`);
+      return 1;
+    }
+    error(exc.message);
+    return 1;
+  }
+  if (stat.isSymbolicLink()) {
+    error(`Refusing to read workflow definition for run '${runId}': target is a symlink`);
+    return 1;
+  }
+  let definition;
+  try {
+    definition = WorkflowDefinition.fromYamlFile(defPath);
+  } catch {
+    try {
+      const raw = JSON.parse(readFileSync(defPath, "utf-8").replace(/^# serialized from string source\n/, ""));
+      definition = new WorkflowDefinition(raw);
+    } catch (exc) {
+      error(`Invalid workflow definition for run '${runId}': ${exc.message}`);
+      return 1;
+    }
+  }
+  console.log(JSON.stringify({ run_id: runId, definition: definition.data, workflow_scopes: [] }));
   return 0;
 }
 

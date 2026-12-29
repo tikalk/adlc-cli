@@ -314,10 +314,18 @@ export class GateStep extends StepBase {
 
       // Interactive: prompt the user; show_file contents are folded into the
       // displayed message so the operator can review before choosing.
-      choice = await GateStep.prompt(
-        GateStep.composePrompt(output.message, showFile),
-        options,
-      );
+      try {
+        choice = await GateStep.prompt(
+          GateStep.composePrompt(output.message, showFile),
+          options,
+        );
+      } catch (err) {
+        if (err?.code === "GATE_INTERRUPTED") {
+          output.interrupted = true;
+          return new StepResult({ status: StepStatus.PAUSED, output });
+        }
+        throw err;
+      }
     }
     output.choice = choice;
     const answeredBy = (process.env.ADLC_ANSWERED_BY ?? "").trim();
@@ -374,17 +382,21 @@ export class GateStep extends StepBase {
     return `${text}\n\n${body}`;
   }
 
-  static async prompt(message, options) {
+  static async prompt(message, options, { input = process.stdin, output = process.stdout } = {}) {
     const lines = sanitizeLines(message);
     lines.push("");
     // combine(), not a template literal: a template literal would drop the
     // SafeString tag, and panel()'s asText() would then strip the ESC byte
     // and leave a literal "[36m" visible in the prompt.
     options.forEach((opt, i) => lines.push(combine(style(`[${i + 1}]`, ACCENT), " ", sanitize(opt))));
-    out("");
-    out(panel({ title: "Gate", lines }));
+    const writeLine = (line = "") => {
+      if (output === process.stdout) out(line);
+      else output.write(`${String(line)}\n`);
+    };
+    writeLine("");
+    writeLine(panel({ title: "Gate", lines }));
 
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    const rl = createInterface({ input, output });
     const askOnce = () =>
       new Promise((resolveP) => {
         let settled = false;
@@ -395,21 +407,31 @@ export class GateStep extends StepBase {
           }
         };
         rl.question(`  ${style("Choose", ACCENT)} ${tint(`[1-${options.length}]`, "gray")}: `, (answer) =>
-          done({ interrupted: false, answer }),
+          done({ kind: "answer", answer }),
         );
-        // Ctrl-C / EOF during the question: default to the last option
-        // (usually reject), mirroring upstream's EOFError/KeyboardInterrupt.
-        rl.on("close", () => done({ interrupted: true }));
+        // Ctrl-C is not a gate verdict — pause instead of approving or
+        // rejecting (upstream #4529).
+        rl.on("SIGINT", () => done({ kind: "sigint" }));
+        // EOF (stdin closed): fall back to a declared reject/abort option so
+        // an unanswered review never silently approves when reject is not last
+        // (upstream #4529).
+        rl.on("close", () => done({ kind: "eof" }));
       });
 
     try {
       while (true) {
-        const { interrupted, answer } = await askOnce();
-        if (interrupted) {
-          out("");
-          return options[options.length - 1];
+        const event = await askOnce();
+        if (event.kind === "sigint") {
+          writeLine("");
+          const err = new Error("Gate prompt interrupted (SIGINT).");
+          err.code = "GATE_INTERRUPTED";
+          throw err;
         }
-        const raw = answer.trim();
+        if (event.kind === "eof") {
+          writeLine("");
+          return options.find((o) => isRejection(o)) ?? options[options.length - 1];
+        }
+        const raw = event.answer.trim();
         if (/^\d+$/.test(raw) && 1 <= parseInt(raw, 10) && parseInt(raw, 10) <= options.length) {
           return options[parseInt(raw, 10) - 1];
         }
@@ -417,7 +439,7 @@ export class GateStep extends StepBase {
         if (options.some((o) => o.toLowerCase() === lower)) {
           return options.find((o) => o.toLowerCase() === lower);
         }
-        out(combine('  ', style(sym.failure, "red"), ' ', tint(`Invalid choice. Enter 1-${options.length} or an option name.`, "gray")));
+        writeLine(combine('  ', style(sym.failure, "red"), ' ', tint(`Invalid choice. Enter 1-${options.length} or an option name.`, "gray")));
       }
     } finally {
       rl.close();

@@ -75,10 +75,10 @@ test("list literal ignores trailing and empty commas, keeps ''", () => {
   assert.deepEqual(evaluateExpression("{{ ['', 'a'] }}", c), ["", "a"]);
 });
 
-test("list literal followed by index is not misparsed as one literal", () => {
+test("list literal followed by index resolves element (upstream #5624)", () => {
   const c = ctx();
-  assert.equal(evaluateExpression("{{ [1,2,3][1] }}", c), null);
-  assert.equal(evaluateExpression("{{ [1,2][0] }}", c), null);
+  assert.equal(evaluateExpression("{{ [1,2,3][1] }}", c), 2);
+  assert.equal(evaluateExpression("{{ [1,2][0] }}", c), 1);
   assert.deepEqual(evaluateExpression("{{ [1, 2, 3] }}", c), [1, 2, 3]);
   assert.deepEqual(evaluateExpression("{{ ['a]', 'b'] }}", c), ["a]", "b"]);
 });
@@ -131,8 +131,9 @@ test("from_json rejects every malformed form", () => {
 });
 
 test("unknown filter name raises (with and without args)", () => {
-  assert.throws(() => evaluateExpression("{{ inputs.items | length }}", ctx({ inputs: { items: [1, 2, 3] } })), /unknown filter 'length'/);
-  assert.throws(() => evaluateExpression("{{ inputs.text | length(2) }}", ctx({ inputs: { text: "hello" } })), /unknown filter 'length'/);
+  // Retargeted from 'length' now that #4766 adds length as a built-in filter.
+  assert.throws(() => evaluateExpression("{{ inputs.items | nosuchfilter }}", ctx({ inputs: { items: [1, 2, 3] } })), /unknown filter 'nosuchfilter'/);
+  assert.throws(() => evaluateExpression("{{ inputs.text | nosuchfilter(2) }}", ctx({ inputs: { text: "hello" } })), /unknown filter 'nosuchfilter'/);
 });
 
 test("filter argument type guards raise ValueError-shaped errors", () => {

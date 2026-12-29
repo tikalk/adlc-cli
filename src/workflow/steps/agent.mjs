@@ -83,12 +83,13 @@ function resolveAgent(config, context) {
   );
 }
 
-// Resolve agent setting (model or mode): step value > workflow default > CLI flag/env > null.
+// Resolve agent setting (model/mode/reasoning_effort/context_size):
+// env override > step value > workflow default > null.
 // Either level can specify a single string (applies to all agents) OR a mapping
 // keyed by agent/integration name (e.g. { opencode: "plan", "claude-code": "plan" }).
 export function resolveAgentSetting(stepValue, workflowDefault, agentKey, envOverride) {
   const pick = (val) => {
-    if (val === null || val === undefined) return null;
+    if (val === null || val === undefined || val === "") return null;
     if (typeof val === "string") return val;
     if (typeof val === "object" && !Array.isArray(val)) {
       // The exact name first, then its alias (gemini <-> gemini-cli): both
@@ -103,15 +104,151 @@ export function resolveAgentSetting(stepValue, workflowDefault, agentKey, envOve
     }
     return null;
   };
-  return envOverride?.trim() || pick(stepValue) || pick(workflowDefault) || null;
+  const resolved = envOverride?.trim() || pick(stepValue) || pick(workflowDefault) || null;
+  return resolved === "" ? null : resolved;
+}
+
+// Per-step dispatch settings (upstream #5248): opaque argv-safe tokens
+// (no leading '-', whitespace, control chars, or shell metacharacters).
+export const DISPATCH_SETTING_KEYS = Object.freeze(["reasoning_effort", "context_size"]);
+const DISPATCH_SETTING_VALUE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export const DEFAULT_CAPTURE_MAX_BYTES = 1024 * 1024; // 1 MiB (upstream #4957)
+
+function validateDispatchSettingField(errors, config, stepKind, field) {
+  if (!(field in config)) return;
+  const val = config[field];
+  if (val === null || val === undefined || val === "") return;
+  if (typeof val === "string") {
+    if (!val.includes("{{") && !DISPATCH_SETTING_VALUE.test(val)) {
+      errors.push(`${stepKind} step ${rid(config)}: '${field}' must be an argv-safe token matching ${DISPATCH_SETTING_VALUE.source}, got ${JSON.stringify(val)}.`);
+    }
+    return;
+  }
+  if (typeof val === "object" && !Array.isArray(val)) {
+    for (const [k, v] of Object.entries(val)) {
+      if (v === null || v === "") continue;
+      if (typeof v !== "string" || (!v.includes("{{") && !DISPATCH_SETTING_VALUE.test(v))) {
+        errors.push(`${stepKind} step ${rid(config)}: '${field}.${k}' must be an argv-safe token matching ${DISPATCH_SETTING_VALUE.source}, got ${JSON.stringify(v)}.`);
+      }
+    }
+    return;
+  }
+  errors.push(`${stepKind} step ${rid(config)}: '${field}' must be a string, mapping, or null, got ${typeName(val)}.`);
+}
+
+function validateCaptureMaxBytes(errors, config, stepKind) {
+  if (!("capture_max_bytes" in config) || config.capture_max_bytes === null || config.capture_max_bytes === undefined) return;
+  const v = config.capture_max_bytes;
+  if (typeof v === "boolean" || !Number.isInteger(v) || v < -1) {
+    errors.push(`${stepKind} step ${rid(config)}: 'capture_max_bytes' must be an integer >= 0 (or -1 for unlimited), got ${JSON.stringify(v)}.`);
+  }
+}
+
+function resolveDispatchSetting(config, context, agentKey, field, defaultField) {
+  const stepVal = config[field];
+  const fromStep = stepVal !== null && stepVal !== undefined && stepVal !== "";
+  const source = fromStep ? `step '${field}'` : `workflow.${field}`;
+  let value = resolveAgentSetting(stepVal, context[defaultField], agentKey, null);
+  if (value === null) return { value: null, error: null };
+  if (typeof value === "string" && value.includes("{{")) {
+    try {
+      const evaluated = evaluateExpression(value, context);
+      if (evaluated === null || evaluated === undefined || evaluated === "") return { value: null, error: null };
+      if (typeof evaluated !== "string") {
+        return { value: null, error: `Step ${rid(config)}: ${source} evaluated to non-string (${typeName(evaluated)}).` };
+      }
+      value = evaluated;
+    } catch (exc) {
+      return { value: null, error: `Step ${rid(config)}: failed to evaluate ${source}: ${exc.message}` };
+    }
+  }
+  if (typeof value !== "string" || !DISPATCH_SETTING_VALUE.test(value)) {
+    return {
+      value: null,
+      error: `Step ${rid(config)}: ${source} must be an argv-safe token matching ${DISPATCH_SETTING_VALUE.source}, got ${JSON.stringify(value)}.`,
+    };
+  }
+  return { value, error: null };
+}
+
+// Byte-bounded stream collector that drains past the cap so the child never
+// blocks on a full pipe and trims strictly at a UTF-8 character boundary.
+export function createByteBoundedBuffer(maxBytes = DEFAULT_CAPTURE_MAX_BYTES) {
+  const unlimited = maxBytes === -1;
+  const chunks = [];
+  let bytes = 0;
+  let truncated = false;
+  return {
+    append(chunk) {
+      if (chunk === null || chunk === undefined) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf-8");
+      if (buf.byteLength === 0) return;
+      if (unlimited) {
+        chunks.push(buf);
+        bytes += buf.byteLength;
+        return;
+      }
+      if (bytes >= maxBytes) {
+        truncated = true;
+        return;
+      }
+      const remaining = maxBytes - bytes;
+      if (buf.byteLength <= remaining) {
+        chunks.push(buf);
+        bytes += buf.byteLength;
+        return;
+      }
+      // Trim at a valid UTF-8 code-point boundary so multi-byte characters are
+      // never split into replacement glyphs.
+      let end = remaining;
+      while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+      if (end > 0) chunks.push(buf.subarray(0, end));
+      bytes = maxBytes;
+      truncated = true;
+    },
+    get truncated() {
+      return truncated;
+    },
+    toString() {
+      return Buffer.concat(chunks).toString("utf-8");
+    },
+  };
 }
 
 async function runAgentStep({ agentKey, model, mode, prompt, context, config, timeoutSec }) {
+  const captureMaxBytes = config.capture_max_bytes ?? DEFAULT_CAPTURE_MAX_BYTES;
+  if (typeof captureMaxBytes === "boolean" || !Number.isInteger(captureMaxBytes) || captureMaxBytes < -1) {
+    return new StepResult({
+      status: StepStatus.FAILED,
+      error: `Step ${rid(config)}: 'capture_max_bytes' must be an integer >= 0 (or -1 for unlimited), got ${JSON.stringify(captureMaxBytes)}.`,
+      output: { integration: agentKey ?? null, model: model ?? null, mode: mode ?? null, input: prompt, stdout: "", stderr: "", exit_code: -1 },
+    });
+  }
+  const reasoning = resolveDispatchSetting(config, context, agentKey, "reasoning_effort", "defaultReasoningEffort");
+  if (reasoning.error) {
+    return new StepResult({
+      status: StepStatus.FAILED,
+      error: reasoning.error,
+      output: { integration: agentKey ?? null, model: model ?? null, mode: mode ?? null, input: prompt, stdout: "", stderr: "", exit_code: -1 },
+    });
+  }
+  const ctxSize = resolveDispatchSetting(config, context, agentKey, "context_size", "defaultContextSize");
+  if (ctxSize.error) {
+    return new StepResult({
+      status: StepStatus.FAILED,
+      error: ctxSize.error,
+      output: { integration: agentKey ?? null, model: model ?? null, mode: mode ?? null, input: prompt, stdout: "", stderr: "", exit_code: -1 },
+    });
+  }
+  const reasoningEffort = reasoning.value;
+  const contextSize = ctxSize.value;
+
   if (!agentKey) {
     return new StepResult({
       status: StepStatus.FAILED,
       error: `Step ${rid(config)}: no agent/integration configured. Set step 'integration:', workflow 'workflow.integration:', or .adlc/init-options.json agent.`,
-      output: { integration: null, model: model ?? null, mode: mode ?? null, input: prompt, stdout: "", stderr: "", exit_code: -1 },
+      output: { integration: null, model: model ?? null, mode: mode ?? null, reasoning_effort: reasoningEffort, context_size: contextSize, input: prompt, stdout: "", stderr: "", exit_code: -1 },
     });
   }
   let profile;
@@ -121,7 +258,7 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
     return new StepResult({
       status: StepStatus.FAILED,
       error: `Step ${rid(config)}: unknown agent/integration ${JSON.stringify(agentKey)}. Run 'adlc-cli agent list' for supported keys.`,
-      output: { integration: agentKey, model: model ?? null, mode: mode ?? null, input: prompt, stdout: "", stderr: "", exit_code: -1 },
+      output: { integration: agentKey, model: model ?? null, mode: mode ?? null, reasoning_effort: reasoningEffort, context_size: contextSize, input: prompt, stdout: "", stderr: "", exit_code: -1 },
     });
   }
 
@@ -136,8 +273,10 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
   // answer once.
   prepareQuestionRun(runEnv, context, config);
 
-  // runTask streams lines; collect them as the step's stdout.
-  let stdout = "";
+  // runTask streams lines; collect them byte-bounded as stdout/stderr
+  // (upstream #4957) so verbose agents cannot exhaust memory or state.json.
+  const stdoutBuf = createByteBoundedBuffer(captureMaxBytes);
+  const stderrBuf = createByteBoundedBuffer(captureMaxBytes);
   let exit = { code: null, signal: null };
   let timedOut = false;
   let timer = null;
@@ -146,7 +285,11 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
   // agent stdout line as it streams. Both land next to the transcript files
   // so a burst maps to agent output by time. Capture-time redact: the tee
   // masks each line with the agent's env before writing (never raw).
-  const stepRunDir = join(context.projectRoot, ".adlc", "workflows", "runs", context.runId);
+  const hasSafeRunDir =
+    typeof context.runId === "string" && SAFE_ID.test(context.runId) && Boolean(context.projectRoot);
+  const stepRunDir = hasSafeRunDir
+    ? join(context.projectRoot, ".adlc", "workflows", "runs", context.runId)
+    : null;
   let stopMem = async () => {};
   let eventTee = () => {};
   eventTee.close = async () => {};
@@ -158,31 +301,36 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
     // from run+step ids so the post-step dump reads this step's own session.
     const agentSessionId = stepSessionId({ runId: context.runId, stepId: config.id });
     if (agentSessionId && profile.sessionFlag) runEnv.ADLC_AGENT_SESSION_ID = agentSessionId;
-    eventTee = startEventTee(stepRunDir, config.id);
+    if (stepRunDir) eventTee = startEventTee(stepRunDir, config.id);
     taskHandle = runTask({
       profile,
       prompt,
       model,
       mode,
+      reasoningEffort,
+      contextSize,
       sessionId: profile.sessionFlag ? agentSessionId : undefined,
       cwd: context.projectRoot || process.cwd(),
       env: runEnv,
       onLine: (line) => {
-        stdout += line + "\n";
+        stdoutBuf.append(line + "\n");
         // H3: redact with the full spawn env (same as shell steps), not the
         // ~7 ADLC_* run vars — fewer masks means cleartext secrets in the ref.
         try { eventTee(redactSecrets(line, { ...process.env, ...runEnv })); } catch {}
+      },
+      onStderr: (chunk) => {
+        stderrBuf.append(chunk);
       },
     });
     // H2: sample the agent child's RSS by pid. Started post-spawn: a step
     // that never spawns leaves no sampler behind, and a failed start hits
     // the catch below with stopMem still a no-op.
-    stopMem = startMemSampler(stepRunDir, config.id, { agentPid: taskHandle.pid });
+    if (stepRunDir) stopMem = startMemSampler(stepRunDir, config.id, { agentPid: taskHandle.pid });
   } catch (err) {
     return new StepResult({
       status: StepStatus.FAILED,
       error: `Agent step ${rid(config)} failed to start: ${err.message}`,
-      output: { integration: agentKey, model: model ?? null, mode: mode ?? null, input: prompt, stdout: "", stderr: err.message, exit_code: -1 },
+      output: { integration: agentKey, model: model ?? null, mode: mode ?? null, reasoning_effort: reasoningEffort, context_size: contextSize, input: prompt, stdout: "", stderr: err.message, exit_code: -1 },
     });
   }
   const { promise, kill } = taskHandle;
@@ -221,14 +369,19 @@ async function runAgentStep({ agentKey, model, mode, prompt, context, config, ti
     capturedSessionId = taskHandle.getSessionId?.() ?? null;
   } catch {}
 
+  const fullEnv = { ...process.env, ...runEnv };
   const output = {
     integration: agentKey,
     model: model ?? null,
     mode: mode ?? null,
+    ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+    ...(contextSize ? { context_size: contextSize } : {}),
     input: prompt,
-    stdout,
-    stderr: "",
+    stdout: stdoutBuf.toString(),
+    stderr: redactSecrets(stderrBuf.toString(), fullEnv),
     exit_code: exit.code,
+    ...(stdoutBuf.truncated ? { stdout_truncated: true } : {}),
+    ...(stderrBuf.truncated ? { stderr_truncated: true } : {}),
   };
 
   if (process.listenerCount("SIGINT") > 0 && exit.signal === "SIGINT") {
@@ -544,9 +697,10 @@ async function emitStepTranscript(context, config, output, { capturedSessionId }
     // Session dump is opencode-only: prefer the real session ID captured from
     // JSONL output (Option B), fall back to the minted ID (for agents that
     // don't emit JSONL), else skip the sqlite lookup entirely.
+    // Reuse resolveAgent so ADLC_AGENT and .adlc/init-options.json resolve too.
     let resolvedSessionId = capturedSessionId ?? null;
     if (!resolvedSessionId) {
-      const agentKey = config.integration ?? context.defaultIntegration ?? null;
+      const agentKey = resolveAgent(config, context);
       try {
         if (agentKey && getRunProfile(agentKey).sessionFlag) {
           resolvedSessionId = stepSessionId({ runId, stepId });
@@ -634,6 +788,9 @@ export class PromptStep extends StepBase {
         (typeof config.mode !== "object" || Array.isArray(config.mode))) {
       errors.push(`Prompt step ${rid(config)}: 'mode' must be a string, mapping, or null, got ${typeName(config.mode)}.`);
     }
+    validateDispatchSettingField(errors, config, "Prompt", "reasoning_effort");
+    validateDispatchSettingField(errors, config, "Prompt", "context_size");
+    validateCaptureMaxBytes(errors, config, "Prompt");
     if ("timeout" in config) {
       const t = config.timeout;
       if (typeof t === "boolean" || typeof t !== "number" || !Number.isFinite(t) || t <= 0) {
@@ -683,7 +840,9 @@ export class CommandStep extends StepBase {
 
     // Compose the dispatch prompt: "/<command> <args>" style — agents with
     // installed factory skills resolve the slash form natively.
-    const args = input.args !== undefined ? String(input.args) : "";
+    // A single `{{ }}` expression resolving to null must send no args rather
+    // than the literal text "null" (upstream #5016).
+    const args = input.args !== undefined && input.args !== null ? String(input.args) : "";
     const extraOptions = Object.entries(options)
       .map(([k, v]) => (v === true ? `--${k}` : `--${k} ${String(v)}`))
       .join(" ");
@@ -712,6 +871,9 @@ export class CommandStep extends StepBase {
         (typeof config.mode !== "object" || Array.isArray(config.mode))) {
       errors.push(`Command step ${rid(config)}: 'mode' must be a string, mapping, or null, got ${typeName(config.mode)}.`);
     }
+    validateDispatchSettingField(errors, config, "Command", "reasoning_effort");
+    validateDispatchSettingField(errors, config, "Command", "context_size");
+    validateCaptureMaxBytes(errors, config, "Command");
     if ("timeout" in config) {
       const t = config.timeout;
       if (typeof t === "boolean" || typeof t !== "number" || !Number.isFinite(t) || t <= 0) {

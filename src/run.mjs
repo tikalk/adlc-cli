@@ -14,7 +14,7 @@ export function buildRunCommand(agentKey, prompt, opts = {}) {
   return buildCommandFromProfile(profile, prompt, opts);
 }
 
-function buildCommandFromProfile(profile, prompt, { model, mode, requireApproval, sessionId } = {}) {
+function buildCommandFromProfile(profile, prompt, { model, mode, reasoningEffort, contextSize, requireApproval, sessionId } = {}) {
   const args = [...profile.args];
 
   if (requireApproval?.length > 0) {
@@ -41,6 +41,23 @@ function buildCommandFromProfile(profile, prompt, { model, mode, requireApproval
       args.push(profile.modeFlag, mode);
     } else {
       throw new Error(`agent has no execution-mode flag; cannot set mode ${JSON.stringify(mode)}`);
+    }
+  }
+
+  // Per-step dispatch settings (upstream #5248): fail loudly when the agent
+  // profile does not declare the corresponding flag rather than dropping it.
+  if (reasoningEffort) {
+    if (profile.reasoningEffortFlag) {
+      args.push(profile.reasoningEffortFlag, reasoningEffort);
+    } else {
+      throw new Error(`agent has no reasoning_effort flag; cannot set reasoning_effort ${JSON.stringify(reasoningEffort)}`);
+    }
+  }
+  if (contextSize) {
+    if (profile.contextSizeFlag) {
+      args.push(profile.contextSizeFlag, contextSize);
+    } else {
+      throw new Error(`agent has no context_size flag; cannot set context_size ${JSON.stringify(contextSize)}`);
     }
   }
 
@@ -108,8 +125,8 @@ function buildCommandFromProfile(profile, prompt, { model, mode, requireApproval
   return { cmd: profile.binary, args, env };
 }
 
-export function runTask({ profile, prompt, model, mode, requireApproval, sessionId, cwd, onLine, env: extraEnv }) {
-  const { cmd, args, env } = buildCommandFromProfile(profile, prompt, { model, mode, requireApproval, sessionId });
+export function runTask({ profile, prompt, model, mode, reasoningEffort, contextSize, requireApproval, sessionId, cwd, onLine, onStderr, env: extraEnv }) {
+  const { cmd, args, env } = buildCommandFromProfile(profile, prompt, { model, mode, reasoningEffort, contextSize, requireApproval, sessionId });
   // Caller-supplied variables (e.g. the workflow run context, ADR-444).
   if (extraEnv) Object.assign(env, extraEnv);
 
@@ -159,7 +176,10 @@ export function runTask({ profile, prompt, model, mode, requireApproval, session
     }
 
     if (child.stderr) {
-      child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+      child.stderr.on("data", (chunk) => {
+        if (onStderr) onStderr(chunk);
+        else process.stderr.write(chunk);
+      });
     }
 
     child.on("error", (cause) => {

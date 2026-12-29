@@ -1,8 +1,9 @@
 // Shell step — run a local shell command.
 // Ported from upstream spec-kit step/shell/__init__.py @ adbd62a.
 
-import { exec } from "node:child_process";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
+import { isWindows } from "../../utils/spawn.mjs";
 import { StepBase, StepContext, StepResult, StepStatus, typeName } from "../base.mjs";
 import { evaluateExpression } from "../expressions.mjs";
 import { captureStepTranscript, prepareStepOutput, readStepOutput, runContextEnv } from "./agent.mjs";
@@ -17,8 +18,21 @@ export class ShellStep extends StepBase {
   static typeKey = "shell";
 
   async execute(config, context) {
+    const strictError = ShellStep.strictError(config);
+    if (strictError !== null) {
+      return new StepResult({
+        status: StepStatus.FAILED,
+        error: strictError,
+        output: { exit_code: -1, stdout: "", stderr: "invalid strict mode" },
+      });
+    }
+    const strict = config.strict === true;
+
     let runCmd = config.run ?? "";
-    if (typeof runCmd === "string" && runCmd.includes("{{")) {
+    if (!strict && typeof runCmd === "string" && runCmd.includes("{{")) {
+      // Leave run-expression errors to propagate so WorkflowEngine marks the
+      // run failed and tags the error (adlc-cli X1/X2/X5 contract; upstream
+      // #5181/#5624 only catch env expression errors).
       runCmd = evaluateExpression(runCmd, context);
     }
     runCmd = String(runCmd);
@@ -49,8 +63,27 @@ export class ShellStep extends StepBase {
     }
     const stepEnv = {};
     for (const [name, raw] of Object.entries(config.env ?? {})) {
-      const value = typeof raw === "string" && raw.includes("{{") ? evaluateExpression(raw, context) : raw;
-      stepEnv[name] = envText(value);
+      let value = raw;
+      if (typeof raw === "string" && raw.includes("{{")) {
+        try {
+          value = evaluateExpression(raw, context);
+        } catch (exc) {
+          return new StepResult({
+            status: StepStatus.FAILED,
+            error: `Shell step ${reprId(config)}: env ${JSON.stringify(name)}: ${redactSecrets(String(exc?.message ?? exc))}`,
+            output: { exit_code: -1, stdout: "", stderr: "invalid environment expression" },
+          });
+        }
+      }
+      const text = envText(value);
+      if (text.includes("\0")) {
+        return new StepResult({
+          status: StepStatus.FAILED,
+          error: `Shell step ${reprId(config)}: env ${JSON.stringify(name)} must not contain NUL characters.`,
+          output: { exit_code: -1, stdout: "", stderr: "invalid environment value" },
+        });
+      }
+      stepEnv[name] = text;
     }
 
     // Run context + structured output (ADR-444 §5), as for agent steps. A file
@@ -176,14 +209,35 @@ export class ShellStep extends StepBase {
     return null;
   }
 
+  // Opt-in strict shell mode (upstream #5181): reject expression interpolation
+  // inside `run:` so dynamic data can only enter through `env:`.
+  static strictError(config) {
+    if (!("strict" in config)) return null;
+    if (typeof config.strict !== "boolean") {
+      return `Shell step ${reprId(config)}: 'strict' must be a boolean, got ${typeName(config.strict)}.`;
+    }
+    if (!config.strict) return null;
+    if (!("run" in config) || typeof config.run !== "string") {
+      return `Shell step ${reprId(config)}: 'run' must be a string in strict mode.`;
+    }
+    if (config.run.includes("{{")) {
+      return `Shell step ${reprId(config)}: strict mode forbids expressions in 'run'; bind dynamic values through 'env' instead.`;
+    }
+    return null;
+  }
+
   validate(config) {
     const errors = super.validate(config);
+    const strictError = ShellStep.strictError(config);
+    if (strictError !== null) errors.push(strictError);
     const envError = ShellStep.envError(config);
     if (envError !== null) errors.push(envError);
-    if (!("run" in config)) {
-      errors.push(`Shell step ${reprId(config)} is missing 'run' field.`);
-    } else if (typeof config.run !== "string") {
-      errors.push(`Shell step ${reprId(config)}: 'run' must be a string, got ${typeName(config.run)}.`);
+    if (config.strict !== true) {
+      if (!("run" in config)) {
+        errors.push(`Shell step ${reprId(config)} is missing 'run' field.`);
+      } else if (typeof config.run !== "string") {
+        errors.push(`Shell step ${reprId(config)}: 'run' must be a string, got ${typeName(config.run)}.`);
+      }
     }
     const outputFormat = config.output_format;
     if (outputFormat !== null && outputFormat !== undefined && outputFormat !== "json") {
@@ -225,21 +279,112 @@ function stderrTail(stderr, env = process.env) {
   return ` stderr: ${tail}`;
 }
 
+const MAX_SHELL_BUFFER = 10 * 1024 * 1024;
+
+function killChildTree(child) {
+  if (!isWindows && Number.isInteger(child.pid) && child.pid > 0) {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+      return;
+    } catch {
+      // Group may already be gone — fall through to direct kill.
+    }
+  }
+  try { child.kill("SIGKILL"); } catch {}
+}
+
 function execAsync(cmd, opts) {
   return new Promise((resolveP) => {
     let interrupted = false;
-    const child = exec(cmd, opts, (err, stdout, stderr) => {
-      process.off("SIGINT", onInt);
-      resolveP({ err, stdout, stderr, interrupted });
+    let timedOut = false;
+    let overflowed = false;
+    let settled = false;
+    let timer = null;
+    const outChunks = [];
+    const errChunks = [];
+    let outBytes = 0;
+    let errBytes = 0;
+
+    const child = spawn(cmd, {
+      cwd: opts.cwd,
+      env: opts.env,
+      shell: true,
+      detached: !isWindows,
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    // SIGINT while this command runs: kill the child and mark the run
-    // interrupted so the engine converts the failure to PAUSED. The engine's
-    // own flag still fires — this handler only owns the child's fate.
+
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      process.off("SIGINT", onInt);
+      resolveP({
+        err,
+        stdout: Buffer.concat(outChunks).toString("utf-8"),
+        stderr: Buffer.concat(errChunks).toString("utf-8"),
+        interrupted,
+      });
+    };
+
     const onInt = () => {
       interrupted = true;
-      try { child.kill("SIGKILL"); } catch {}
+      killChildTree(child);
     };
     process.on("SIGINT", onInt);
+
+    if (Number.isFinite(opts.timeout) && opts.timeout > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        killChildTree(child);
+      }, opts.timeout);
+      if (timer.unref) timer.unref();
+    }
+
+    child.stdout?.on("data", (chunk) => {
+      if (overflowed) return;
+      outBytes += chunk.byteLength;
+      if (outBytes > MAX_SHELL_BUFFER) {
+        overflowed = true;
+        killChildTree(child);
+        return;
+      }
+      outChunks.push(chunk);
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (overflowed) return;
+      errBytes += chunk.byteLength;
+      if (errBytes > MAX_SHELL_BUFFER) {
+        overflowed = true;
+        killChildTree(child);
+        return;
+      }
+      errChunks.push(chunk);
+    });
+
+    child.on("error", (err) => finish(err));
+    child.on("close", (code, signal) => {
+      if (overflowed) {
+        const err = new Error(`stdout/stderr maxBuffer (${MAX_SHELL_BUFFER} bytes) exceeded`);
+        err.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+        finish(err);
+        return;
+      }
+      if (timedOut) {
+        const err = new Error(`Command timed out`);
+        err.killed = true;
+        err.signal = signal ?? "SIGKILL";
+        finish(err);
+        return;
+      }
+      if (code === 0 && !signal) {
+        finish(null);
+        return;
+      }
+      const err = new Error(`Command failed with ${code !== null ? `exit code ${code}` : `signal ${signal}`}`);
+      err.code = code ?? 1;
+      err.signal = signal;
+      finish(err);
+    });
   });
 }
 

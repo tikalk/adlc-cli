@@ -242,6 +242,7 @@ async function runNewTree({ command, args, flags }, argv) {
         case "resume":
         case "status":
         case "summary":
+        case "definition":
         case "validate":
         case "state":
         case "park":

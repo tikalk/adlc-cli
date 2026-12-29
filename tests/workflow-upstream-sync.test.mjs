@@ -1,0 +1,561 @@
+// Regression and feature tests for upstream spec-kit workflow sync
+// (adbd62a..3a826c99) and adlc-cli hardening fixes.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+import {
+  evaluateExpression,
+  evaluateCondition,
+} from "../src/workflow/expressions.mjs";
+import { StepContext, StepStatus, RunStatus } from "../src/workflow/base.mjs";
+import {
+  WorkflowEngine,
+  WorkflowDefinition,
+  RunState,
+  validateWorkflow,
+} from "../src/workflow/engine.mjs";
+import { STEP_REGISTRY } from "../src/workflow/registry.mjs";
+import { GateStep } from "../src/workflow/steps/gate.mjs";
+import { ShellStep } from "../src/workflow/steps/shell.mjs";
+import {
+  CommandStep,
+  PromptStep,
+  createByteBoundedBuffer,
+} from "../src/workflow/steps/agent.mjs";
+import { installWorkflow, WorkflowRegistry } from "../src/workflow/catalog.mjs";
+import { buildRunCommand, runTask } from "../src/run.mjs";
+
+const CLI = resolve(dirname(fileURLToPath(import.meta.url)), "..", "bin", "adlc-cli.mjs");
+
+function makeTmp(prefix = "adlc-wf-sync-") {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+function runCli(cwd, args) {
+  return spawnSync(process.execPath, [CLI, ...args], {
+    cwd,
+    encoding: "utf-8",
+    timeout: 30_000,
+  });
+}
+
+// ── Expressions: parser fixes & new filters ──────────────────────────────
+
+test("expressions: parenthesized boolean groups and pipes (#4417)", () => {
+  const ctx = { inputs: { a: true, b: false, c: false, payload: '["x","y"]' } };
+  assert.equal(evaluateExpression("{{ (inputs.b or inputs.a) and inputs.a }}", ctx), true);
+  assert.equal(evaluateExpression("{{ (inputs.a or inputs.b) and inputs.c }}", ctx), false);
+  assert.equal(evaluateExpression("{{ (inputs.payload | from_json | length) }}", ctx), 2);
+  assert.equal(evaluateExpression("{{ ((inputs.a)) }}", ctx), true);
+});
+
+test("expressions: and/or short-circuit protects guarded operands (#4923)", () => {
+  const empty = { inputs: { payload: "", ok: true } };
+  assert.equal(evaluateExpression("{{ inputs.payload != '' and (inputs.payload | from_json | length) }}", empty), false);
+  assert.equal(evaluateExpression("{{ inputs.ok or (inputs.payload | from_json) }}", empty), true);
+
+  const filled = { inputs: { payload: '["a"]', ok: false } };
+  assert.equal(evaluateExpression("{{ inputs.payload != '' and (inputs.payload | from_json | length) }}", filled), true);
+  assert.equal(evaluateExpression("{{ inputs.ok or (inputs.payload | from_json | length) }}", filled), true);
+});
+
+test("expressions: negative and chained list indices (#4416, #5624)", () => {
+  const ctx = {
+    steps: {
+      s1: {
+        output: {
+          items: ["first", "middle", "last"],
+          matrix: [["a", "b"], ["c", "d"]],
+        },
+      },
+    },
+  };
+  assert.equal(evaluateExpression("{{ steps.s1.output.items[-1] }}", ctx), "last");
+  assert.equal(evaluateExpression("{{ steps.s1.output.items[-3] }}", ctx), "first");
+  assert.equal(evaluateExpression("{{ steps.s1.output.items[-4] }}", ctx), null);
+  assert.equal(evaluateExpression("{{ steps.s1.output.matrix[0][1] }}", ctx), "b");
+  assert.equal(evaluateExpression("{{ steps.s1.output.matrix[-1][-2] }}", ctx), "c");
+  assert.equal(evaluateExpression("{{ steps.s1.output.matrix[5][0] }}", ctx), null);
+});
+
+test("expressions: multiline and tab whitespace around operators (#4801)", () => {
+  const ctx = { inputs: { skip: true, scope: "docs", tags: ["a", "b"] } };
+  assert.equal(evaluateExpression("{{ inputs.skip or\n  inputs.scope == 'other' }}", ctx), true);
+  assert.equal(evaluateExpression("{{ 'a'\tin\n\tinputs.tags }}", ctx), true);
+  assert.equal(evaluateExpression("{{ 'z'\tnot\n\tin inputs.tags }}", ctx), true);
+  assert.equal(evaluateExpression("{{ 'a\n  b' }}", ctx), "a\n  b");
+});
+
+test("expressions: chained comparisons evaluate pairwise (#5203)", () => {
+  assert.equal(evaluateExpression("{{ 0 <= inputs.n <= 10 }}", { inputs: { n: 5 } }), true);
+  assert.equal(evaluateExpression("{{ 0 <= inputs.n <= 10 }}", { inputs: { n: 0 } }), true);
+  assert.equal(evaluateExpression("{{ 0 <= inputs.n <= 10 }}", { inputs: { n: 10 } }), true);
+  assert.equal(evaluateExpression("{{ 0 <= inputs.n <= 10 }}", { inputs: { n: 50 } }), false);
+  assert.equal(evaluateExpression("{{ 0 <= inputs.n <= 10 }}", { inputs: { n: -1 } }), false);
+  // Explicit parens end the chain and compare bool <= int → false (#5629).
+  assert.equal(evaluateExpression("{{ (0 <= inputs.n) <= 10 }}", { inputs: { n: 5 } }), false);
+  // Pairwise short-circuit: stops before evaluating a failing RHS filter in parens.
+  assert.equal(evaluateExpression("{{ 5 < 1 < (inputs.bad | from_json) }}", { inputs: { bad: "nope" } }), false);
+});
+
+test("expressions: numeric-string ==/!= coercion without coercing booleans (#5310, #5629)", () => {
+  assert.equal(evaluateExpression("{{ '10' == 10 }}", {}), true);
+  assert.equal(evaluateExpression("{{ '10' != 10 }}", {}), false);
+  assert.equal(evaluateExpression("{{ '1e2' == 100 }}", {}), true);
+  assert.equal(evaluateExpression("{{ 1e3 }}", {}), 1000);
+  assert.equal(evaluateExpression("{{ 1.5e-2 }}", {}), 0.015);
+  assert.equal(evaluateExpression("{{ '1' == true }}", {}), false);
+  assert.equal(evaluateExpression("{{ '0' == false }}", {}), false);
+  assert.equal(evaluateExpression("{{ '1' >= true }}", {}), false);
+  assert.equal(evaluateExpression("{{ 1 == true }}", {}), false);
+  assert.equal(evaluateExpression("{{ 1 >= true }}", {}), false);
+  assert.equal(evaluateExpression("{{ '10' >= 10 }}", {}), true);
+});
+
+test("expressions: multi-arg filter calls rejected while list literal args work (#3893)", () => {
+  assert.throws(() => evaluateExpression("{{ inputs.missing | default(1, 2) }}", { inputs: {} }), /unsupported form/);
+  assert.throws(() => evaluateExpression("{{ inputs.tags | join(',', 'x') }}", { inputs: { tags: ["a"] } }), /unsupported form/);
+  assert.deepEqual(evaluateExpression("{{ inputs.missing | default([1, 2]) }}", { inputs: {} }), [1, 2]);
+  assert.throws(() => evaluateExpression("{{ inputs.count + 1 }}", { inputs: { count: 1 } }), /Unexpected character/);
+});
+
+test("expressions: upper, lower, split, length, and to_json filters (#4766, #5637)", () => {
+  const ctx = {
+    inputs: {
+      name: "AbC",
+      csv: "a,b,c",
+      items: [1, 2, 3],
+      obj: { b: 2, a: 1, emoji: "😀", uni: "שלום" },
+      lone: "\ud800",
+      mapObj: { a: 1 },
+    },
+  };
+  assert.equal(evaluateExpression("{{ inputs.name | upper }}", ctx), "ABC");
+  assert.equal(evaluateExpression("{{ inputs.name | lower }}", ctx), "abc");
+  assert.deepEqual(evaluateExpression("{{ inputs.csv | split(',') }}", ctx), ["a", "b", "c"]);
+  assert.equal(evaluateExpression("{{ inputs.items | length }}", ctx), 3);
+  assert.equal(evaluateExpression("{{ inputs.name | length }}", ctx), 3);
+  assert.equal(evaluateCondition("{{ inputs.items | length }}", ctx), true);
+  assert.equal(evaluateCondition("{{ '' | length }}", ctx), false);
+  // Deterministic sorted keys, non-ASCII and emoji preserved verbatim.
+  assert.equal(evaluateExpression("{{ inputs.obj | to_json }}", ctx), '{"a":1,"b":2,"emoji":"😀","uni":"שלום"}');
+  // Lone UTF-16 surrogate escaped so output stays valid UTF-8 (#5637).
+  assert.equal(evaluateExpression("{{ inputs.lone | to_json }}", ctx), '"\\ud800"');
+  // Strict validation on new filters.
+  assert.throws(() => evaluateExpression("{{ 42 | upper }}", ctx), /upper: expected a string/);
+  assert.throws(() => evaluateExpression("{{ 42 | lower }}", ctx), /lower: expected a string/);
+  assert.throws(() => evaluateExpression("{{ 'a,b' | split('') }}", ctx), /separator must not be empty/);
+  assert.throws(() => evaluateExpression("{{ 42 | split(',') }}", ctx), /split: expected a string value/);
+  assert.throws(() => evaluateExpression("{{ inputs.mapObj | length }}", ctx), /length: expected a list or string/);
+  assert.throws(() => evaluateExpression("{{ inputs.name | upper('x') }}", ctx), /upper: expected/);
+  assert.throws(() => evaluateExpression("{{ inputs.name | to_json() }}", ctx), /to_json: expected/);
+  assert.throws(() => evaluateExpression("{{ inputs.bad | to_json }}", { inputs: { bad: NaN } }), /non-finite/);
+});
+
+// ── Gate prompt interrupt & EOF safety (#4529) ───────────────────────────
+
+test("gate prompt: EOF prefers declared reject/abort option, SIGINT interrupts (#4529)", async () => {
+  const sendEof = async (options) => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const p = GateStep.prompt("Approve?", options, { input, output });
+    input.end();
+    return p;
+  };
+  assert.equal(await sendEof(["reject", "approve"]), "reject");
+  assert.equal(await sendEof(["approve", "reject", "request-changes"]), "reject");
+  assert.equal(await sendEof(["approve", "abort", "continue"]), "abort");
+  assert.equal(await sendEof(["approve", "reject"]), "reject");
+
+  const sigInput = new PassThrough();
+  const sigOutput = new PassThrough();
+  sigOutput.isTTY = true;
+  const sigPromise = GateStep.prompt("Approve?", ["approve", "reject"], { input: sigInput, output: sigOutput });
+  // With a TTY output, Node readline translates Ctrl-C (\x03) into the rl 'SIGINT' event.
+  setImmediate(() => sigInput.write("\x03"));
+  await assert.rejects(() => sigPromise, (err) => err.code === "GATE_INTERRUPTED");
+});
+
+// ── Engine: input-before-snapshot (#5435), save-before-log (#5492), coerceInput (#5027) ─
+
+test("engine: invalid startup inputs leave existing run snapshot untouched (#5435)", async () => {
+  const { dir, cleanup } = makeTmp();
+  try {
+    const wfPath = join(dir, "wf.yml");
+    writeFileSync(wfPath, `schema_version: "1.0"
+workflow: { id: snap-test, name: Snap, version: "1.0.0" }
+inputs:
+  count: { type: number, required: true }
+steps:
+  - id: s1
+    type: shell
+    run: "echo ok"
+`, "utf-8");
+    const runDir = join(dir, ".adlc", "workflows", "runs", "keepme01");
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, "workflow.yml"), "original-snapshot\n", "utf-8");
+
+    const engine = new WorkflowEngine(dir);
+    const def = engine.loadWorkflow(wfPath);
+    await assert.rejects(() => engine.execute(def, {}, "keepme01", STEP_REGISTRY), /Required input/);
+    assert.equal(readFileSync(join(runDir, "workflow.yml"), "utf-8"), "original-snapshot\n");
+
+    await assert.rejects(() => engine.execute(def, {}, "freshbad", STEP_REGISTRY), /Required input/);
+    assert.equal(existsSync(join(dir, ".adlc", "workflows", "runs", "freshbad")), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test("engine: state.save() runs before state.appendLog() on finish and failure (#5492)", async () => {
+  const { dir, cleanup } = makeTmp();
+  const origAppend = RunState.prototype.appendLog;
+  try {
+    const wfPath = join(dir, "wf.yml");
+    writeFileSync(wfPath, `schema_version: "1.0"
+workflow: { id: log-fail, name: Log Fail, version: "1.0.0" }
+steps:
+  - id: s1
+    type: shell
+    run: "echo ok"
+`, "utf-8");
+    RunState.prototype.appendLog = async function (entry) {
+      if (entry.event === "workflow_finished") throw new Error("disk full on log");
+      return origAppend.call(this, entry);
+    };
+    const engine = new WorkflowEngine(dir);
+    const def = engine.loadWorkflow(wfPath);
+    await assert.rejects(() => engine.execute(def, {}, "logfail1", STEP_REGISTRY), /disk full on log/);
+    const state = JSON.parse(readFileSync(join(dir, ".adlc", "workflows", "runs", "logfail1", "state.json"), "utf-8"));
+    assert.equal(state.status, RunStatus.COMPLETED, "state.json must not remain stuck in running");
+  } finally {
+    RunState.prototype.appendLog = origAppend;
+    cleanup();
+  }
+});
+
+test("coerceInput: rejects blank number strings and unsafe integers (> 2^53) (#5027)", () => {
+  assert.throws(() => WorkflowEngine.coerceInput("n", "", { type: "number" }), /expected a number/);
+  assert.throws(() => WorkflowEngine.coerceInput("n", "   ", { type: "number" }), /expected a number/);
+  assert.throws(
+    () => WorkflowEngine.coerceInput("id", "9007199254740993", { type: "number" }),
+    /exceeds JavaScript safe integer range/,
+  );
+  assert.throws(
+    () => WorkflowEngine.coerceInput("id", "-9007199254740993", { type: "number" }),
+    /exceeds JavaScript safe integer range/,
+  );
+  assert.equal(WorkflowEngine.coerceInput("id", "9007199254740991", { type: "number" }), 9007199254740991);
+  assert.equal(WorkflowEngine.coerceInput("r", "3.14", { type: "number" }), 3.14);
+});
+
+// ── Shell step: env expr error, NUL check, strict mode (#5181), group kill ─
+
+test("shell: env expression errors and NUL values return FAILED; strict forbids {{ in run (#5181)", async () => {
+  const { dir, cleanup } = makeTmp();
+  try {
+    const shell = new ShellStep();
+    const ctx = new StepContext({ projectRoot: dir, runId: "sh01", inputs: { nul: "a\0b", v: "hi" } });
+
+    const badEnv = await shell.execute(
+      { id: "s1", run: "echo ok", env: { BAD: "{{ 'x' | nosuchfilter }}" } },
+      ctx,
+    );
+    assert.equal(badEnv.status, StepStatus.FAILED);
+    assert.match(badEnv.error, /env "BAD"/);
+
+    const nulEnv = await shell.execute(
+      { id: "s2", run: "echo ok", env: { BAD: "{{ inputs.nul }}" } },
+      ctx,
+    );
+    assert.equal(nulEnv.status, StepStatus.FAILED);
+    assert.match(nulEnv.error, /NUL/);
+
+    const badStrict = { id: "s3", strict: true, run: "echo {{ inputs.v }}" };
+    assert.match(shell.validate(badStrict).join(" "), /strict mode forbids expressions/);
+    const execStrict = await shell.execute(badStrict, ctx);
+    assert.equal(execStrict.status, StepStatus.FAILED);
+    assert.match(execStrict.error, /strict mode forbids expressions/);
+
+    assert.match(shell.validate({ id: "s4", strict: "yes", run: "echo ok" }).join(" "), /'strict' must be a boolean/);
+
+    const goodStrict = await shell.execute(
+      {
+        id: "s5",
+        strict: true,
+        env: { VALUE: "{{ inputs.v }}" },
+        run: `node -e "process.stdout.write(process.env.VALUE)"`,
+      },
+      ctx,
+    );
+    assert.equal(goodStrict.status, StepStatus.COMPLETED, goodStrict.error ?? "");
+    assert.equal(goodStrict.output.stdout, "hi");
+  } finally {
+    cleanup();
+  }
+});
+
+test("shell: timeout kills child process group on POSIX", { skip: process.platform === "win32" }, async () => {
+  const { dir, cleanup } = makeTmp();
+  try {
+    const pidFile = join(dir, "grandchild.pid");
+    const result = await new ShellStep().execute(
+      {
+        id: "slow",
+        timeout: 0.3,
+        run: `node -e "const fs=require('fs'),cp=require('child_process');const c=cp.spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{stdio:'ignore'});fs.writeFileSync(process.env.PIDFILE,String(c.pid));setTimeout(()=>{},30000);"`,
+        env: { PIDFILE: pidFile },
+      },
+      new StepContext({ projectRoot: dir, runId: "grp01" }),
+    );
+    assert.equal(result.status, StepStatus.FAILED);
+    assert.match(result.error, /timed out/);
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf-8").trim());
+      await new Promise((r) => setTimeout(r, 150));
+      let alive = true;
+      try { process.kill(pid, 0); } catch { alive = false; }
+      if (alive) {
+        try { process.kill(pid, "SIGKILL"); } catch {}
+      }
+      assert.equal(alive, false, `grandchild PID ${pid} survived shell timeout`);
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+// ── Catalog: symlink guards ──────────────────────────────────────────────
+
+test("catalog: refuses symlinks on installed workflow file, dir, and dangling registry", async () => {
+  const { dir, cleanup } = makeTmp();
+  try {
+    const target = join(dir, "victim.yml");
+    writeFileSync(target, "original\n", "utf-8");
+
+    const wfDir = join(dir, ".adlc", "workflows", "my-wf");
+    mkdirSync(wfDir, { recursive: true });
+    symlinkSync(target, join(wfDir, "workflow.yml"));
+
+    await assert.rejects(
+      () => installWorkflow(dir, "factory", { as: "my-wf" }),
+      /target is a symlink/,
+    );
+    assert.equal(readFileSync(target, "utf-8"), "original\n");
+
+    // Dangling symlink at workflow-registry.json must be refused too.
+    const danglingDir = makeTmp("adlc-wf-dangling-").dir;
+    try {
+      const regDir = join(danglingDir, ".adlc", "workflows");
+      mkdirSync(regDir, { recursive: true });
+      symlinkSync(join(danglingDir, "does-not-exist.json"), join(regDir, "workflow-registry.json"));
+      assert.throws(() => new WorkflowRegistry(danglingDir), /target is a symlink/);
+    } finally {
+      rmSync(danglingDir, { recursive: true, force: true });
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+// ── Agent step: null args (#5016), byte cap (#4957), dispatch settings (#5248) ─
+
+test("createByteBoundedBuffer: truncates at UTF-8 character boundary and handles 0 / -1", () => {
+  const buf = createByteBoundedBuffer(6);
+  // "a" (1 byte) + "😀" (4 bytes) = 5 bytes; next "😀" (4 bytes) exceeds 6 → must not split.
+  buf.append("a😀😀");
+  assert.equal(buf.truncated, true);
+  assert.equal(buf.toString(), "a😀");
+  assert.equal(buf.toString().includes("\ufffd"), false);
+
+  const zero = createByteBoundedBuffer(0);
+  zero.append("abc");
+  assert.equal(zero.truncated, true);
+  assert.equal(zero.toString(), "");
+
+  const unlim = createByteBoundedBuffer(-1);
+  unlim.append("hello ");
+  unlim.append("world");
+  assert.equal(unlim.truncated, false);
+  assert.equal(unlim.toString(), "hello world");
+});
+
+test("agent steps: CommandStep omits null args (#5016), caps stdout/stderr (#4957), guards null runId", async () => {
+  const { dir, cleanup } = makeTmp();
+  const fakeBin = join(dir, "bin");
+  mkdirSync(fakeBin, { recursive: true });
+  const fakeOpencode = join(fakeBin, process.platform === "win32" ? "opencode.cmd" : "opencode");
+  const script = join(dir, "fake-opencode.mjs");
+  writeFileSync(script, `
+const args = process.argv.slice(2);
+process.stdout.write("ARGS=" + JSON.stringify(args) + "\\n");
+process.stdout.write("X".repeat(200) + "\\n");
+process.stderr.write("SECRET=glpat-1234567890abcdefghij " + "E".repeat(200) + "\\n");
+`, "utf-8");
+  if (process.platform === "win32") {
+    writeFileSync(fakeOpencode, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`, "utf-8");
+  } else {
+    writeFileSync(fakeOpencode, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, "utf-8");
+    chmodSync(fakeOpencode, 0o755);
+  }
+  const origPath = process.env.PATH;
+  process.env.PATH = `${fakeBin}${process.platform === "win32" ? ";" : ":"}${origPath}`;
+  try {
+    const cmd = new CommandStep();
+    const res = await cmd.execute(
+      {
+        id: "c1",
+        command: "demo",
+        integration: "opencode",
+        capture_max_bytes: 120,
+        input: { args: "{{ inputs.missing }}" },
+      },
+      new StepContext({ projectRoot: dir, runId: null, inputs: {} }),
+    );
+    assert.equal(res.status, StepStatus.COMPLETED, res.error ?? "");
+    assert.equal(res.output.input, "/demo", "null args must not become '/demo null'");
+    assert.equal(res.output.stdout_truncated, true);
+    assert.equal(res.output.stderr_truncated, true);
+    assert.equal(res.output.stderr.includes("glpat-"), false, "stderr must be redacted");
+    assert.ok(Buffer.byteLength(res.output.stdout, "utf-8") <= 120);
+    assert.ok(Buffer.byteLength(res.output.stderr, "utf-8") <= 120);
+  } finally {
+    process.env.PATH = origPath;
+    cleanup();
+  }
+});
+
+test("dispatch settings: validation, flag forwarding, and fail-closed on unsupported profile (#5248)", async () => {
+  const { dir, cleanup } = makeTmp();
+  try {
+    const yaml = `schema_version: "1.0"
+workflow:
+  id: ds-demo
+  name: Dispatch Settings
+  version: "1.0.0"
+  reasoning_effort: high
+  context_size:
+    opencode: 128k
+steps:
+  - id: p1
+    type: prompt
+    prompt: "hello"
+    integration: opencode
+    reasoning_effort: medium
+`;
+    const def = WorkflowDefinition.fromString(yaml);
+    assert.deepEqual(validateWorkflow(def, STEP_REGISTRY), []);
+
+    const badDef = WorkflowDefinition.fromString(`schema_version: "1.0"
+workflow:
+  id: ds-bad
+  name: Bad
+  version: "1.0.0"
+  reasoning_effort: "--inject"
+steps:
+  - id: p1
+    type: prompt
+    prompt: "hi"
+    context_size: "bad value!"
+`);
+    const errs = validateWorkflow(badDef, STEP_REGISTRY).join("\n");
+    assert.match(errs, /workflow\.reasoning_effort/);
+    assert.match(errs, /'context_size' must be an argv-safe token/);
+
+    // Existing built-in profiles declare no flag → fail loudly before spawn.
+    assert.throws(
+      () => buildRunCommand("opencode", "hello", { reasoningEffort: "high" }),
+      /agent has no reasoning_effort flag/,
+    );
+    assert.throws(
+      () => buildRunCommand("opencode", "hello", { contextSize: "128k" }),
+      /agent has no context_size flag/,
+    );
+
+    const promptRes = await new PromptStep().execute(
+      { id: "p1", prompt: "hi", integration: "opencode", reasoning_effort: "high" },
+      new StepContext({ projectRoot: dir, runId: "dsrun01" }),
+    );
+    assert.equal(promptRes.status, StepStatus.FAILED);
+    assert.match(promptRes.error, /agent has no reasoning_effort flag/);
+
+    // Synthetic profile declaring the flags passes them verbatim.
+    const fakeProfile = {
+      binary: process.execPath,
+      args: ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", "--"],
+      promptPosition: "arg",
+      reasoningEffortFlag: "--effort",
+      contextSizeFlag: "--ctx",
+    };
+    const lines = [];
+    const { promise } = runTask({
+      profile: fakeProfile,
+      prompt: "hi",
+      reasoningEffort: "high",
+      contextSize: "128k",
+      cwd: dir,
+      onLine: (l) => lines.push(l),
+    });
+    const exit = await promise;
+    assert.equal(exit.code, 0);
+    assert.deepEqual(JSON.parse(lines[0]), ["--effort", "high", "--ctx", "128k", "hi"]);
+  } finally {
+    cleanup();
+  }
+});
+
+// ── CLI: workflow definition <run_id> --json (#4912) ─────────────────────
+
+test("CLI: workflow definition exports frozen definition, requires --json, rejects symlinks (#4912)", () => {
+  const { dir, cleanup } = makeTmp();
+  try {
+    const runDir = join(dir, ".adlc", "workflows", "runs", "def01");
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(
+      join(runDir, "workflow.yml"),
+      `schema_version: "1.0"\nworkflow:\n  id: demo-def\n  name: Demo\n  version: "1.0.0"\nsteps:\n  - id: s1\n    type: shell\n    run: "echo hi"\n`,
+      "utf-8",
+    );
+
+    const noJson = runCli(dir, ["workflow", "definition", "def01"]);
+    assert.equal(noJson.status, 2);
+
+    const ok = runCli(dir, ["workflow", "definition", "def01", "--json"]);
+    assert.equal(ok.status, 0, ok.stderr);
+    const parsed = JSON.parse(ok.stdout);
+    assert.equal(parsed.run_id, "def01");
+    assert.equal(parsed.definition.workflow.id, "demo-def");
+    assert.deepEqual(parsed.workflow_scopes, []);
+
+    const badId = runCli(dir, ["workflow", "definition", "../escape", "--json"]);
+    assert.equal(badId.status, 1);
+
+    const symDir = join(dir, ".adlc", "workflows", "runs", "defsym");
+    mkdirSync(symDir, { recursive: true });
+    symlinkSync(join(runDir, "workflow.yml"), join(symDir, "workflow.yml"));
+    assert.equal(lstatSync(join(symDir, "workflow.yml")).isSymbolicLink(), true);
+    const symRes = runCli(dir, ["workflow", "definition", "defsym", "--json"]);
+    assert.equal(symRes.status, 1);
+    assert.match(symRes.stderr, /symlink/);
+  } finally {
+    cleanup();
+  }
+});

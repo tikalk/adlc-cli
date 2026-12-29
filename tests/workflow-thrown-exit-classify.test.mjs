@@ -22,7 +22,8 @@ process.on("exit", () => {
   }
 });
 
-// Valid for `workflow validate`, throws at run time: `upper` is not a filter.
+// Valid for `workflow validate`, throws at run time: `nosuchfilter` is not a filter
+// (retargeted from `upper`, added by upstream #4766).
 function project() {
   const dir = mkdtempSync(join(tmpdir(), "thrown-classify-"));
   temps.push(dir);
@@ -37,7 +38,7 @@ inputs:
 steps:
   - id: bad
     type: shell
-    run: "echo {{ inputs.who | upper }}"
+    run: "echo {{ inputs.who | nosuchfilter }}"
 `, "utf-8");
   return { dir, wf };
 }
@@ -66,7 +67,7 @@ test("X5: the engine tags the error it rethrows with the run id and status", asy
   await assert.rejects(
     () => engine.execute(engine.loadWorkflow(wf), {}, "x5run", STEP_REGISTRY),
     (err) => {
-      assert.match(err.message, /unknown filter 'upper'/);
+      assert.match(err.message, /unknown filter 'nosuchfilter'/);
       assert.deepEqual(err.adlcRun, { runId: "x5run", status: RunStatus.FAILED });
       assert.equal(classifyWorkflowError(err).exitCode, 10);
       return true;
