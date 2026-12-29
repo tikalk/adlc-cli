@@ -400,7 +400,8 @@ export function parseArgs(argv) {
       flags.since = arg.slice("--since=".length);
     } else if (arg === "-") {
       args.push(arg);
-    } else if (arg === "-h" || arg === "--help") {
+    } else if (command === "factory" && (arg === "-h" || arg === "--help")) {
+      // Scoped to `factory` until other subcommands opt in to flags.help.
       flags.help = true;
     } else if (arg === "--no-color") {
       flags.noColor = true;
