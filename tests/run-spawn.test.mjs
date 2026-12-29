@@ -171,3 +171,47 @@ test("GL-364: agent child keeps the env vars the image config reads, strips the 
     }
   }
 });
+
+test("GL-364: a non-opencode agent keeps the model key it logs in with", async () => {
+  // PR #139 review (second round): the keep list covered the factory's
+  // opencode image only. claude-code reads ANTHROPIC_API_KEY, goose/codex
+  // read OPENAI_API_KEY, gemini reads GOOGLE_API_KEY — stripping those
+  // started the agent with no way to authenticate, which protects nothing:
+  // the agent has to hold the key to work.
+  process.env.ANTHROPIC_API_KEY = "anthropic-test";
+  process.env.OPENAI_API_KEY = "openai-test";
+  process.env.GOOGLE_API_KEY = "google-test";
+  process.env.AWS_SECRET_ACCESS_KEY = "aws-test";
+  try {
+    const seen = [];
+    const prober = {
+      binary: process.execPath,
+      args: ["-e", "console.log(JSON.stringify({anthropic:process.env.ANTHROPIC_API_KEY,openai:process.env.OPENAI_API_KEY,google:process.env.GOOGLE_API_KEY,aws:process.env.AWS_SECRET_ACCESS_KEY}))"],
+      promptPosition: "none",
+    };
+    const { promise } = runTask({ profile: prober, prompt: "x", onLine: (l) => seen.push(l) });
+    await promise;
+    const line = seen.find((l) => l.startsWith('{"anthropic"'));
+    assert.ok(line, "expected the env probe line");
+    const got = JSON.parse(line);
+    assert.equal(got.anthropic, "anthropic-test", "claude-code logs in with ANTHROPIC_API_KEY");
+    assert.equal(got.openai, "openai-test", "goose/codex log in with OPENAI_API_KEY");
+    assert.equal(got.google, "google-test", "gemini logs in with GOOGLE_API_KEY");
+    assert.equal(got.aws, undefined, "unrelated cloud credentials are still stripped");
+  } finally {
+    for (const k of ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "AWS_SECRET_ACCESS_KEY"]) {
+      delete process.env[k];
+    }
+  }
+});
+
+test("GL-364: the registry claude-code profile keeps its own model key", () => {
+  process.env.ANTHROPIC_API_KEY = "anthropic-test";
+  try {
+    const { cmd, env } = buildRunCommand("claude-code", "x");
+    assert.equal(cmd, "claude");
+    assert.equal(env.ANTHROPIC_API_KEY, "anthropic-test");
+  } finally {
+    delete process.env.ANTHROPIC_API_KEY;
+  }
+});

@@ -63,9 +63,6 @@ function buildCommandFromProfile(profile, prompt, { model, mode, requireApproval
     /^SLACK_BOT_TOKEN/i,
     /^SLACK_USER_TOKEN/i,
     /^LITELLM_API_KEY/i,
-    /^OPENAI_API_KEY/i,
-    /^ANTHROPIC_API_KEY/i,
-    /^GOOGLE_API_KEY/i,
     /^AWS_ACCESS_KEY_ID/i,
     /^AWS_SECRET_ACCESS_KEY/i,
     /^AZURE_/i,
@@ -75,6 +72,14 @@ function buildCommandFromProfile(profile, prompt, { model, mode, requireApproval
     /^PASSWORD/i,
     /^TOKEN/i,
   ];
+  // A provider model key is NOT stripped (PR #139 review, second round):
+  // it is the credential the launched agent itself logs in with — claude-code
+  // reads ANTHROPIC_API_KEY, goose/codex read OPENAI_API_KEY, gemini reads
+  // GOOGLE_API_KEY — and a factory review may run on any of those profiles.
+  // Stripping it only breaks the agent; it protects nothing, because the agent
+  // has to hold the key to work. Real isolation is a broker handing out
+  // short-lived, scoped credentials outside the agent's reach (follow-up
+  // task), not an env filter.
   // The agent image's own configuration reads these (agentic-container:
   // docker/opencode.jsonc model provider {env:LITELLM_*}, glab/gh tracker
   // CLIs) — stripping them cuts the child off from the model and the
