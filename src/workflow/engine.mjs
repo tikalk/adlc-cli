@@ -37,6 +37,8 @@ import {
   fetchWorkflowFromUrl,
 } from "./catalog.mjs";
 
+import { DISPATCH_SETTING_VALUE } from "./steps/agent.mjs";
+
 export { RunStatus, StepStatus };
 export { Lease, LeaseHeldError } from "./lease.mjs";
 
@@ -47,7 +49,6 @@ const ID_PATTERN = /^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$/;
 const RUN_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
 
 const RECOGNIZED_REQUIRES_KEYS = ["speckit_version", "integrations"];
-const DISPATCH_SETTING_VALUE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 // -- Workflow Definition --------------------------------------------------
 
@@ -859,26 +860,36 @@ export class WorkflowEngine {
       if (this.interrupted) {
         state.status = RunStatus.PAUSED;
         // Persist state before writing log.jsonl so a failed log write never
-        // leaves the run stuck in `running` (upstream #5492).
-        await state.save();
-        await state.appendLog({ event: "workflow_interrupted" });
-        this.finishSession(state, lease);
+        // leaves the run stuck in `running` (upstream #5492), and always
+        // release the session/lease in finally.
+        try {
+          await state.save();
+          await state.appendLog({ event: "workflow_interrupted" });
+        } finally {
+          this.finishSession(state, lease);
+        }
         return state;
       }
       state.status = RunStatus.FAILED;
       state.error = String(exc?.message ?? exc);
-      await state.save();
-      await state.appendLog({ event: "workflow_failed", error: state.error });
-      this.finishSession(state, lease);
+      try {
+        await state.save();
+        await state.appendLog({ event: "workflow_failed", error: state.error });
+      } finally {
+        this.finishSession(state, lease);
+      }
       throw markRunFailed(exc, state);
     }
 
     if (state.status === RunStatus.RUNNING) {
       state.status = RunStatus.COMPLETED;
     }
-    await state.save();
-    await state.appendLog({ event: "workflow_finished", status: state.status });
-    this.finishSession(state, lease);
+    try {
+      await state.save();
+      await state.appendLog({ event: "workflow_finished", status: state.status });
+    } finally {
+      this.finishSession(state, lease);
+    }
     return state;
   }
 
@@ -997,26 +1008,36 @@ export class WorkflowEngine {
     } catch (exc) {
       if (this.interrupted) {
         state.status = RunStatus.PAUSED;
-        // Persist state before writing log.jsonl (upstream #5492).
-        await state.save();
-        await state.appendLog({ event: "workflow_interrupted" });
-        this.finishSession(state, lease);
+        // Persist state before writing log.jsonl (upstream #5492), and always
+        // release the session/lease in finally.
+        try {
+          await state.save();
+          await state.appendLog({ event: "workflow_interrupted" });
+        } finally {
+          this.finishSession(state, lease);
+        }
         return state;
       }
       state.status = RunStatus.FAILED;
       state.error = String(exc?.message ?? exc);
-      await state.save();
-      await state.appendLog({ event: "resume_failed", error: state.error });
-      this.finishSession(state, lease);
+      try {
+        await state.save();
+        await state.appendLog({ event: "resume_failed", error: state.error });
+      } finally {
+        this.finishSession(state, lease);
+      }
       throw markRunFailed(exc, state);
     }
 
     if (state.status === RunStatus.RUNNING) {
       state.status = RunStatus.COMPLETED;
     }
-    await state.save();
-    await state.appendLog({ event: "workflow_finished", status: state.status });
-    this.finishSession(state, lease);
+    try {
+      await state.save();
+      await state.appendLog({ event: "workflow_finished", status: state.status });
+    } finally {
+      this.finishSession(state, lease);
+    }
     return state;
   }
 

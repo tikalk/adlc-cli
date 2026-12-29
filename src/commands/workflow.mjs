@@ -770,20 +770,33 @@ function cmdWorkflowDefinition(rest, rawArgv = []) {
     error(exc.message);
     return 1;
   }
-  const defPath = join(process.cwd(), RUNS_DIR, runId, "workflow.yml");
+  const runsDir = join(process.cwd(), RUNS_DIR);
+  const runDir = join(runsDir, runId);
+  const defPath = join(runDir, "workflow.yml");
+  const missingMsg = `Run '${runId}' has no persisted workflow definition at ${join(RUNS_DIR, runId, "workflow.yml")}`;
   let stat;
-  try {
-    stat = lstatSync(defPath);
-  } catch (exc) {
-    if (exc?.code === "ENOENT") {
-      error(`Run '${runId}' has no persisted workflow definition at ${join(RUNS_DIR, runId, "workflow.yml")}`);
+  for (const [target, label] of [
+    [runsDir, "runs directory"],
+    [runDir, "run directory"],
+    [defPath, "workflow definition"],
+  ]) {
+    try {
+      stat = lstatSync(target);
+    } catch (exc) {
+      if (exc?.code === "ENOENT") {
+        error(missingMsg);
+        return 1;
+      }
+      error(exc.message);
       return 1;
     }
-    error(exc.message);
-    return 1;
+    if (stat.isSymbolicLink()) {
+      error(`Refusing to read workflow definition for run '${runId}': ${label} is a symlink`);
+      return 1;
+    }
   }
-  if (stat.isSymbolicLink()) {
-    error(`Refusing to read workflow definition for run '${runId}': target is a symlink`);
+  if (!stat.isFile()) {
+    error(`Refusing to read workflow definition for run '${runId}': target is not a regular file`);
     return 1;
   }
   let definition;

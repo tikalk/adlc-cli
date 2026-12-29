@@ -38,6 +38,7 @@ import {
   CommandStep,
   PromptStep,
   createByteBoundedBuffer,
+  resolveAgentSetting,
 } from "../src/workflow/steps/agent.mjs";
 import { installWorkflow, WorkflowRegistry } from "../src/workflow/catalog.mjs";
 import { buildRunCommand, runTask } from "../src/run.mjs";
@@ -143,6 +144,19 @@ test("expressions: >53-bit integer strings and overflowing exponent strings stay
   assert.equal(evaluateExpression('{{ "1e500" == "1e500" }}', {}), true);
   assert.equal(evaluateExpression('{{ "-1e500" == "-1e600" }}', {}), false);
   assert.equal(evaluateExpression('{{ "9007199254740993" == "9007199254740992.0" }}', {}), false);
+  assert.equal(evaluateExpression('{{ "9007199254740993.0" == "9007199254740992.0" }}', {}), false);
+  assert.equal(evaluateExpression('{{ "9007199254740993.0" == "9007199254740992" }}', {}), false);
+  assert.equal(evaluateExpression('{{ "9007199254740993.0" == 9007199254740992 }}', {}), false);
+  assert.equal(evaluateExpression('{{ "9007199254740992.0" == "9007199254740992" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "9007199254740991.0" == 9007199254740991 }}', {}), true);
+  assert.equal(evaluateExpression('{{ "9007199254740993." == "9007199254740992." }}', {}), false);
+  assert.equal(evaluateExpression('{{ "9007199254740993.5" == "9007199254740992.5" }}', {}), false);
+  assert.equal(evaluateExpression('{{ "100000000000000000000" > "9.5" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "100000000000000000000" < "9.5" }}', {}), false);
+  assert.equal(evaluateExpression('{{ "-100000000000000000000" < "-9.5" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "1e500" < "1e1000" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "-0.0" == "0" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "9007199254740993.0" in ["9007199254740992.0"] }}', {}), false);
 });
 
 test("expressions: multi-arg filter calls rejected while list literal args work (#3893)", () => {
@@ -266,6 +280,67 @@ steps:
     await assert.rejects(() => engine.execute(def, {}, "logfail1", STEP_REGISTRY), /disk full on log/);
     const state = JSON.parse(readFileSync(join(dir, ".adlc", "workflows", "runs", "logfail1", "state.json"), "utf-8"));
     assert.equal(state.status, RunStatus.COMPLETED, "state.json must not remain stuck in running");
+    assert.equal(
+      existsSync(join(dir, ".adlc", "workflows", "runs", "logfail1", "lease.json")),
+      false,
+      "lease.json must be released even when appendLog throws",
+    );
+
+    // Failure path in execute() also persists status and releases lease.
+    const failWfPath = join(dir, "wf-throw.yml");
+    writeFileSync(failWfPath, `schema_version: "1.0"
+workflow: { id: log-fail-err, name: Log Fail Err, version: "1.0.0" }
+steps:
+  - id: s1
+    type: shell
+    run: "{{ 'x' | nosuchfilter }}"
+`, "utf-8");
+    RunState.prototype.appendLog = async function (entry) {
+      if (entry.event === "workflow_failed") throw new Error("disk full on fail log");
+      return origAppend.call(this, entry);
+    };
+    const failDef = engine.loadWorkflow(failWfPath);
+    await assert.rejects(() => engine.execute(failDef, {}, "logfail2", STEP_REGISTRY), /disk full on fail log/);
+    const failState = JSON.parse(readFileSync(join(dir, ".adlc", "workflows", "runs", "logfail2", "state.json"), "utf-8"));
+    assert.equal(failState.status, RunStatus.FAILED);
+    assert.equal(
+      existsSync(join(dir, ".adlc", "workflows", "runs", "logfail2", "lease.json")),
+      false,
+      "lease.json must be released when workflow_failed appendLog throws",
+    );
+
+    // Resume path also releases lease on appendLog throw (finish and failure).
+    const resDir = join(dir, ".adlc", "workflows", "runs", "reslog1");
+    mkdirSync(resDir, { recursive: true });
+    writeFileSync(join(resDir, "workflow.yml"), readFileSync(wfPath, "utf-8"), "utf-8");
+    const paused = new RunState({ runId: "reslog1", workflowId: "log-fail", projectRoot: dir });
+    paused.status = RunStatus.PAUSED;
+    paused.currentStepIndex = 0;
+    await paused.save();
+    RunState.prototype.appendLog = async function (entry) {
+      if (entry.event === "workflow_finished") throw new Error("disk full on resume log");
+      return origAppend.call(this, entry);
+    };
+    await assert.rejects(() => engine.resume("reslog1", null, STEP_REGISTRY), /disk full on resume log/);
+    const resState = JSON.parse(readFileSync(join(resDir, "state.json"), "utf-8"));
+    assert.equal(resState.status, RunStatus.COMPLETED);
+    assert.equal(existsSync(join(resDir, "lease.json")), false, "lease.json must be released when resume appendLog throws");
+
+    const resFailDir = join(dir, ".adlc", "workflows", "runs", "reslog2");
+    mkdirSync(resFailDir, { recursive: true });
+    writeFileSync(join(resFailDir, "workflow.yml"), readFileSync(failWfPath, "utf-8"), "utf-8");
+    const pausedFail = new RunState({ runId: "reslog2", workflowId: "log-fail-err", projectRoot: dir });
+    pausedFail.status = RunStatus.PAUSED;
+    pausedFail.currentStepIndex = 0;
+    await pausedFail.save();
+    RunState.prototype.appendLog = async function (entry) {
+      if (entry.event === "resume_failed") throw new Error("disk full on resume_failed log");
+      return origAppend.call(this, entry);
+    };
+    await assert.rejects(() => engine.resume("reslog2", null, STEP_REGISTRY), /disk full on resume_failed log/);
+    const resFailState = JSON.parse(readFileSync(join(resFailDir, "state.json"), "utf-8"));
+    assert.equal(resFailState.status, RunStatus.FAILED);
+    assert.equal(existsSync(join(resFailDir, "lease.json")), false, "lease.json must be released when resume_failed appendLog throws");
   } finally {
     RunState.prototype.appendLog = origAppend;
     cleanup();
@@ -454,6 +529,32 @@ test("createByteBoundedBuffer: truncates at UTF-8 character boundary and handles
   unlim.append("world");
   assert.equal(unlim.truncated, false);
   assert.equal(unlim.toString(), "hello world");
+
+  // Multi-byte UTF-8 split across raw Buffer chunk boundaries.
+  const emoji = Buffer.from("😀", "utf-8");
+  const splitTrunc = createByteBoundedBuffer(2);
+  splitTrunc.append(emoji.subarray(0, 2));
+  splitTrunc.append(emoji.subarray(2));
+  assert.equal(splitTrunc.truncated, true);
+  assert.equal(splitTrunc.toString(), "");
+  assert.equal(splitTrunc.toString().includes("\ufffd"), false);
+
+  const splitPrefix = createByteBoundedBuffer(3);
+  splitPrefix.append(Buffer.concat([Buffer.from("a", "utf-8"), emoji.subarray(0, 2)]));
+  splitPrefix.append(emoji.subarray(2));
+  assert.equal(splitPrefix.truncated, true);
+  assert.equal(splitPrefix.toString(), "a");
+
+  const splitFits = createByteBoundedBuffer(10);
+  splitFits.append(emoji.subarray(0, 2));
+  splitFits.append(emoji.subarray(2));
+  assert.equal(splitFits.truncated, false);
+  assert.equal(splitFits.toString(), "😀");
+
+  const byteByByte = createByteBoundedBuffer(4);
+  for (let i = 0; i < emoji.byteLength; i++) byteByByte.append(emoji.subarray(i, i + 1));
+  assert.equal(byteByByte.truncated, false);
+  assert.equal(byteByByte.toString(), "😀");
 });
 
 test("agent steps: CommandStep omits null args (#5016), caps stdout/stderr (#4957), guards null runId", async () => {
@@ -555,6 +656,31 @@ steps:
     assert.equal(promptRes.status, StepStatus.FAILED);
     assert.match(promptRes.error, /agent has no reasoning_effort flag/);
 
+    // Explicit null/empty entries in a per-agent map win instead of falling through.
+    assert.equal(resolveAgentSetting({ opencode: null }, { default: "high" }, "opencode", null), null);
+    assert.equal(resolveAgentSetting({ opencode: "" }, { default: "high" }, "opencode", null), null);
+    assert.equal(resolveAgentSetting({ default: null }, { default: "high" }, "opencode", null), null);
+    assert.equal(resolveAgentSetting({ gemini: null }, { default: "high" }, "gemini-cli", null), null);
+    assert.equal(resolveAgentSetting(null, "high", "opencode", null), "high");
+
+    // When step map omits the active agent, errors attribute workflow.<field>.
+    const wfAttrRes = await new PromptStep().execute(
+      {
+        id: "p2",
+        prompt: "hi",
+        integration: "opencode",
+        reasoning_effort: { "claude-code": "low" },
+      },
+      new StepContext({
+        projectRoot: dir,
+        runId: "dsrun02",
+        defaultReasoningEffort: { opencode: "--inject" },
+      }),
+    );
+    assert.equal(wfAttrRes.status, StepStatus.FAILED);
+    assert.match(wfAttrRes.error, /workflow\.reasoning_effort/);
+    assert.doesNotMatch(wfAttrRes.error, /step 'reasoning_effort'/);
+
     // Synthetic profile declaring the flags passes them verbatim.
     const fakeProfile = {
       binary: process.execPath,
@@ -613,6 +739,44 @@ test("CLI: workflow definition exports frozen definition, requires --json, rejec
     const symRes = runCli(dir, ["workflow", "definition", "defsym", "--json"]);
     assert.equal(symRes.status, 1);
     assert.match(symRes.stderr, /symlink/);
+
+    // Non-file workflow.yml entry (directory) must be refused.
+    const dirLeaf = join(dir, ".adlc", "workflows", "runs", "defdir");
+    mkdirSync(join(dirLeaf, "workflow.yml"), { recursive: true });
+    const dirLeafRes = runCli(dir, ["workflow", "definition", "defdir", "--json"]);
+    assert.equal(dirLeafRes.status, 1);
+    assert.match(dirLeafRes.stderr, /not a regular file/);
+
+    // Symlinked runs/<runId> directory (including dangling) must be refused.
+    const symRunLink = join(dir, ".adlc", "workflows", "runs", "runsym");
+    symlinkSync(runDir, symRunLink);
+    const symRunRes = runCli(dir, ["workflow", "definition", "runsym", "--json"]);
+    assert.equal(symRunRes.status, 1);
+    assert.match(symRunRes.stderr, /run directory is a symlink/);
+
+    const danglingRunLink = join(dir, ".adlc", "workflows", "runs", "rundangle");
+    symlinkSync(join(dir, "missing-run-dir"), danglingRunLink);
+    const danglingRunRes = runCli(dir, ["workflow", "definition", "rundangle", "--json"]);
+    assert.equal(danglingRunRes.status, 1);
+    assert.match(danglingRunRes.stderr, /run directory is a symlink/);
+
+    // Symlinked runs/ parent directory (including dangling) must be refused.
+    const symRunsRoot = makeTmp("adlc-wf-runs-sym-").dir;
+    try {
+      mkdirSync(join(symRunsRoot, ".adlc", "workflows"), { recursive: true });
+      symlinkSync(join(dir, ".adlc", "workflows", "runs"), join(symRunsRoot, ".adlc", "workflows", "runs"));
+      const symRunsRes = runCli(symRunsRoot, ["workflow", "definition", "def01", "--json"]);
+      assert.equal(symRunsRes.status, 1);
+      assert.match(symRunsRes.stderr, /runs directory is a symlink/);
+
+      rmSync(join(symRunsRoot, ".adlc", "workflows", "runs"));
+      symlinkSync(join(symRunsRoot, "does-not-exist"), join(symRunsRoot, ".adlc", "workflows", "runs"));
+      const dangleRunsRes = runCli(symRunsRoot, ["workflow", "definition", "def01", "--json"]);
+      assert.equal(dangleRunsRes.status, 1);
+      assert.match(dangleRunsRes.stderr, /runs directory is a symlink/);
+    } finally {
+      rmSync(symRunsRoot, { recursive: true, force: true });
+    }
   } finally {
     cleanup();
   }

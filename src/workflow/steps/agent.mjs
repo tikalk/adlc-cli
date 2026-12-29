@@ -87,31 +87,48 @@ function resolveAgent(config, context) {
 // env override > step value > workflow default > null.
 // Either level can specify a single string (applies to all agents) OR a mapping
 // keyed by agent/integration name (e.g. { opencode: "plan", "claude-code": "plan" }).
-export function resolveAgentSetting(stepValue, workflowDefault, agentKey, envOverride) {
-  const pick = (val) => {
-    if (val === null || val === undefined || val === "") return null;
-    if (typeof val === "string") return val;
-    if (typeof val === "object" && !Array.isArray(val)) {
-      // The exact name first, then its alias (gemini <-> gemini-cli): both
-      // names now run, so a map keyed by either must apply to both instead of
-      // falling through to a laxer default.
-      if (agentKey) {
-        for (const key of [agentKey, runAgentKey(agentKey), installAgentKey(agentKey)]) {
-          if (Object.hasOwn(val, key)) return val[key];
-        }
+function pickAgentSetting(val, agentKey) {
+  if (val === null || val === undefined || val === "") return { found: false, value: null };
+  if (typeof val === "string") return { found: true, value: val };
+  if (typeof val === "object" && !Array.isArray(val)) {
+    // The exact name first, then its alias (gemini <-> gemini-cli): both
+    // names now run, so a map keyed by either must apply to both instead of
+    // falling through to a laxer default.
+    if (agentKey) {
+      for (const key of [agentKey, runAgentKey(agentKey), installAgentKey(agentKey)]) {
+        if (Object.hasOwn(val, key)) return { found: true, value: val[key] };
       }
-      if (Object.hasOwn(val, "default")) return val.default;
     }
-    return null;
-  };
-  const resolved = envOverride?.trim() || pick(stepValue) || pick(workflowDefault) || null;
-  return resolved === "" ? null : resolved;
+    if (Object.hasOwn(val, "default")) return { found: true, value: val.default };
+  }
+  return { found: false, value: null };
+}
+
+export function resolveAgentSetting(stepValue, workflowDefault, agentKey, envOverride) {
+  const envVal = envOverride?.trim();
+  if (envVal) return envVal;
+  // An explicit key/default entry in a per-agent map (even null or "") wins
+  // and must not fall through to workflowDefault; a top-level null stepValue
+  // remains "unset" so existing workflows inherit workflowDefault.
+  const stepPick = pickAgentSetting(stepValue, agentKey);
+  if (stepPick.found) {
+    return stepPick.value === null || stepPick.value === undefined || stepPick.value === ""
+      ? null
+      : stepPick.value;
+  }
+  const wfPick = pickAgentSetting(workflowDefault, agentKey);
+  if (wfPick.found) {
+    return wfPick.value === null || wfPick.value === undefined || wfPick.value === ""
+      ? null
+      : wfPick.value;
+  }
+  return null;
 }
 
 // Per-step dispatch settings (upstream #5248): opaque argv-safe tokens
 // (no leading '-', whitespace, control chars, or shell metacharacters).
 export const DISPATCH_SETTING_KEYS = Object.freeze(["reasoning_effort", "context_size"]);
-const DISPATCH_SETTING_VALUE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const DISPATCH_SETTING_VALUE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export const DEFAULT_CAPTURE_MAX_BYTES = 1024 * 1024; // 1 MiB (upstream #4957)
 
@@ -146,10 +163,12 @@ function validateCaptureMaxBytes(errors, config, stepKind) {
 }
 
 function resolveDispatchSetting(config, context, agentKey, field, defaultField) {
-  const stepVal = config[field];
-  const fromStep = stepVal !== null && stepVal !== undefined && stepVal !== "";
+  const stepPick = pickAgentSetting(config[field], agentKey);
+  const fromStep = stepPick.found;
+  const wfPick = fromStep ? { found: false, value: null } : pickAgentSetting(context[defaultField], agentKey);
   const source = fromStep ? `step '${field}'` : `workflow.${field}`;
-  let value = resolveAgentSetting(stepVal, context[defaultField], agentKey, null);
+  const rawValue = fromStep ? stepPick.value : wfPick.value;
+  let value = rawValue === null || rawValue === undefined || rawValue === "" ? null : rawValue;
   if (value === null) return { value: null, error: null };
   if (typeof value === "string" && value.includes("{{")) {
     try {
@@ -170,6 +189,24 @@ function resolveDispatchSetting(config, context, agentKey, field, defaultField) 
     };
   }
   return { value, error: null };
+}
+
+function trimIncompleteUtf8Tail(buf) {
+  if (buf.byteLength === 0) return buf;
+  let start = buf.byteLength - 1;
+  let cont = 0;
+  while (start >= 0 && (buf[start] & 0xc0) === 0x80 && cont < 3) {
+    start--;
+    cont++;
+  }
+  if (start < 0) return buf;
+  const lead = buf[start];
+  let expectedLen = 0;
+  if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+  else return buf;
+  return buf.byteLength - start < expectedLen ? buf.subarray(0, start) : buf;
 }
 
 // Byte-bounded stream collector that drains past the cap so the child never
@@ -211,7 +248,8 @@ export function createByteBoundedBuffer(maxBytes = DEFAULT_CAPTURE_MAX_BYTES) {
       return truncated;
     },
     toString() {
-      return Buffer.concat(chunks).toString("utf-8");
+      const combined = Buffer.concat(chunks);
+      return (unlimited ? combined : trimIncompleteUtf8Tail(combined)).toString("utf-8");
     },
   };
 }

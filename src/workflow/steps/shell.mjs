@@ -182,8 +182,8 @@ export class ShellStep extends StepBase {
       await emitStepTranscript(context, config, { stdout: "" });
       return new StepResult({
         status: StepStatus.FAILED,
-        error: `Shell command failed: ${redactSecrets(String(err.message))}`,
-        output: { exit_code: -1, stdout: "", stderr: redactSecrets(String(err.message)) },
+        error: `Shell command failed: ${redactSecrets(String(err.message), env)}`,
+        output: { exit_code: -1, stdout: "", stderr: redactSecrets(String(err.message), env) },
       });
     }
   }
