@@ -38,6 +38,9 @@ export class StepContext {
     this.defaultModel = fields.defaultModel ?? null;
     // Workflow-level default execution mode (e.g. plan vs build, string or per-agent mapping).
     this.defaultMode = fields.defaultMode ?? null;
+    // Workflow-level default per-step dispatch settings (upstream #5248).
+    this.defaultReasoningEffort = fields.defaultReasoningEffort ?? null;
+    this.defaultContextSize = fields.defaultContextSize ?? null;
     // Workflow-level default options.
     this.defaultOptions = fields.defaultOptions ?? {};
     // Project root path.

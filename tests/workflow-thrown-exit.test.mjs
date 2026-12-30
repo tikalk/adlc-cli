@@ -41,7 +41,8 @@ process.on("exit", () => {
   }
 });
 
-// Valid for `workflow validate`, throws at run time: `upper` is not a filter.
+// Valid for `workflow validate`, throws at run time: `nosuchfilter` is not a filter
+// (retargeted from `upper`, added by upstream #4766).
 const THROWS = `schema_version: "1.0"
 workflow:
   id: throws
@@ -55,7 +56,7 @@ steps:
     run: "echo first"
   - id: bad
     type: shell
-    run: "echo {{ inputs.who | upper }}"
+    run: "echo {{ inputs.who | nosuchfilter }}"
 `;
 const FAILS = `schema_version: "1.0"
 workflow:
@@ -102,7 +103,7 @@ test("X1: a workflow that throws exits with the failed code (10), not 1", () => 
   const failed = events(r.stdout).find((e) => e.type === "run_failed");
   assert.ok(failed, "run_failed is emitted");
   assert.equal(failed.status, "failed");
-  assert.match(failed.error, /unknown filter 'upper'/);
+  assert.match(failed.error, /unknown filter 'nosuchfilter'/);
   const state = savedState(dir);
   assert.equal(state.status, "failed");
   assert.equal(state.current_step_id, "bad");
