@@ -1578,9 +1578,10 @@ describe("Registry: events data", () => {
     assert.ok(!BODY_INJECTION_EVENTS.has("session_end"));
   });
 
-  it("9 event agents configured", () => {
+  it("10 event agents configured", () => {
     const keys = Object.keys(EVENT_AGENTS).sort();
     assert.deepEqual(keys, [
+      "antigravity",
       "claude-code",
       "codex",
       "cursor",

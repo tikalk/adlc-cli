@@ -300,7 +300,9 @@ export function installHooks(agentKey, projectRoot, resolvedEvents, agentSkillsD
 
   if (Object.keys(resolvedEvents).length === 0) {
     // Empty resolved map: strip prior hooks (spec-kit #3).
-    return removeNativeEventHooks(agentKey, projectRoot);
+    return agentConfig.format === "antigravity-json"
+      ? removeAntigravityHooks(agentKey, projectRoot)
+      : removeNativeEventHooks(agentKey, projectRoot);
   }
 
   switch (agentConfig.format) {
@@ -314,6 +316,8 @@ export function installHooks(agentKey, projectRoot, resolvedEvents, agentSkillsD
       return generateToml(projectRoot, resolvedEvents, agentSkillsDir, agentConfig, agentKey);
     case "json-root-nested":
       return generateJsonRootNested(projectRoot, resolvedEvents, agentSkillsDir, agentConfig, agentKey);
+    case "antigravity-json":
+      return generateAntigravityJson(projectRoot, resolvedEvents, agentSkillsDir, agentConfig, agentKey);
     default:
       return null;
   }
@@ -1248,6 +1252,136 @@ function mergeJsonRootNested(existing, newEntries) {
   return result;
 }
 
+// ── Antigravity: named-hook protojson (.agents/hooks.json) ──────────────
+
+const ANTIGRAVITY_FLAT_EVENTS = new Set(["SessionStart", "PreInvocation", "PostInvocation", "Stop"]);
+const ANTIGRAVITY_TOOL_MAP = {
+  write: "write_file",
+  edit: "edit_file",
+  bash: "run_command",
+};
+
+function shellQuote(value) {
+  const str = String(value);
+  if (/^[A-Za-z0-9_./:-]+$/.test(str)) return str;
+  return `'${str.replace(/'/g, "'\\''")}'`;
+}
+
+function mapAntigravityMatcher(matcher, canonicalEvent) {
+  if (!matcher) {
+    return canonicalEvent === "file_edited" ? "write_file|edit_file" : "*";
+  }
+  return matcher
+    .split("|")
+    .map((token) => {
+      const lower = token.toLowerCase();
+      return Object.hasOwn(ANTIGRAVITY_TOOL_MAP, lower) ? ANTIGRAVITY_TOOL_MAP[lower] : token;
+    })
+    .join("|");
+}
+
+function buildAntigravityCommand(canonicalEvent, handler, skillsDir, agentConfig) {
+  const timeout = handler.timeout || 60;
+  const effectiveSkillsDir = skillsDir || ".agents/skills";
+  const envelope = resolveEnvelope(agentConfig, canonicalEvent);
+  // Antigravity runs hook commands with CWD set to the directory containing
+  // hooks.json (.agents/), so reference dispatcher.mjs relative to .agents/.
+  const args = ["dispatcher.mjs", canonicalEvent, handler.skill, effectiveSkillsDir, String(timeout)];
+  if (envelope) args.push(envelope);
+  if (canonicalEvent === "pre_tool_use") {
+    args.push(handler.mode === "enforce" ? "enforce" : "log-only");
+  }
+  return "node " + args.map(shellQuote).join(" ");
+}
+
+function buildAntigravityHookSpec(resolvedEvents, skillsDir, agentConfig) {
+  const spec = {};
+  for (const [canonicalEvent, handlers] of Object.entries(resolvedEvents)) {
+    const nativeEvent = agentConfig.canonical_to_native[canonicalEvent];
+    if (!nativeEvent) continue;
+    for (const h of handlers) {
+      const entry = {
+        type: "command",
+        command: buildAntigravityCommand(canonicalEvent, h, skillsDir, agentConfig),
+        timeout: nativeTimeout(agentConfig, h.timeout || 60),
+      };
+      if (!spec[nativeEvent]) spec[nativeEvent] = [];
+      if (ANTIGRAVITY_FLAT_EVENTS.has(nativeEvent)) {
+        spec[nativeEvent].push(entry);
+      } else {
+        spec[nativeEvent].push({
+          matcher: mapAntigravityMatcher(h.matcher, canonicalEvent),
+          hooks: [entry],
+        });
+      }
+    }
+  }
+  return spec;
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function generateAntigravityJson(projectRoot, resolvedEvents, skillsDir, agentConfig, agentKey) {
+  const configPath = join(projectRoot, agentConfig.config_file);
+  validateSafeDestination(configPath, projectRoot);
+  mkdirSync(dirname(configPath), { recursive: true });
+
+  const hookName = agentConfig.hook_name || "adlc-skills";
+  const hookSpec = buildAntigravityHookSpec(resolvedEvents, skillsDir, agentConfig);
+  if (Object.keys(hookSpec).length === 0) {
+    return removeAntigravityHooks(agentKey, projectRoot);
+  }
+
+  let existing = {};
+  if (existsSync(configPath)) {
+    try {
+      const parsed = parseJsonPreserving(readFileSync(configPath, "utf-8"));
+      if (!isPlainObject(parsed)) {
+        return { path: agentConfig.config_file, merged: false, error: "parse-failed-preserved" };
+      }
+      existing = parsed;
+    } catch {
+      return { path: agentConfig.config_file, merged: false, error: "parse-failed-preserved" };
+    }
+  }
+
+  // Namespace all managed entries under the stable hook name so unrelated
+  // sibling hooks are preserved and no non-schema marker keys leak into protojson.
+  const merged = { ...existing, [hookName]: hookSpec };
+  writeFileSync(configPath, JSON.stringify(merged, null, 2) + "\n", "utf-8");
+  return { path: agentConfig.config_file, merged: true };
+}
+
+function removeAntigravityHooks(agentKey, projectRoot) {
+  const agentConfig = HOOK_AGENTS[agentKey];
+  const configPath = join(projectRoot, agentConfig.config_file);
+  if (!existsSync(configPath)) return null;
+
+  validateSafeDestination(configPath, projectRoot);
+
+  const hookName = agentConfig.hook_name || "adlc-skills";
+  try {
+    const data = parseJsonPreserving(readFileSync(configPath, "utf-8"));
+    if (!isPlainObject(data)) {
+      return { path: agentConfig.config_file, action: "manual" };
+    }
+    if (!Object.hasOwn(data, hookName)) {
+      return { path: agentConfig.config_file, action: "no-hooks" };
+    }
+    delete data[hookName];
+    if (Object.keys(data).length === 0) {
+      rmSync(configPath);
+      return { path: agentConfig.config_file, action: "deleted" };
+    }
+    writeFileSync(configPath, JSON.stringify(data, null, 2) + "\n", "utf-8");
+    return { path: agentConfig.config_file, action: "cleaned" };
+  } catch {
+    return { path: agentConfig.config_file, action: "manual" };
+  }
+}
+
 // ── Teardown (surgical removal) ─────────────────────────────────────────
 
 export function removeHooks(agentKey, projectRoot) {
@@ -1308,6 +1442,10 @@ export function removeHooks(agentKey, projectRoot) {
 
   if (agentConfig.format === "toml") {
     return removeTomlEvents(agentKey, projectRoot);
+  }
+
+  if (agentConfig.format === "antigravity-json") {
+    return removeAntigravityHooks(agentKey, projectRoot);
   }
 
   return null;

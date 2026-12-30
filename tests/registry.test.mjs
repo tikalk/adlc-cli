@@ -26,11 +26,12 @@ describe("Registry integrity", () => {
     }
   });
 
-  it("9 agents support events", () => {
+  it("10 agents support events", () => {
     const eventAgents = getHookAgents();
-    assert.equal(eventAgents.length, 9);
+    assert.equal(eventAgents.length, 10);
     const keys = eventAgents.map((a) => a.key).sort();
     assert.deepEqual(keys, [
+      "antigravity",
       "claude-code",
       "codex",
       "cursor",

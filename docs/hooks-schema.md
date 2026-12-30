@@ -22,6 +22,40 @@ imports from `@opencode/plugin` — the project needs that package installed
 where opencode resolves plugin imports (e.g. `.opencode/package.json`).
 OpenCode 1.x older than 1.18.29 cannot load the hybrid file; upgrade to use hooks.
 
+## Antigravity (`.agents/hooks.json`)
+
+The Antigravity hook target writes a managed top-level hook entry named
+`"adlc-skills"` into `.agents/hooks.json` (preserving unrelated sibling hook
+names; deleting `.agents/hooks.json` on teardown only if no sibling hooks
+remain). No non-schema marker keys are written because Antigravity parses
+`hooks.json` and hook stdout strictly with protojson (camelCase).
+
+- **`session_start` → `SessionStart`** (flat): wraps non-empty stdout in
+  `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}`; empty stdout
+  emits `{}`.
+- **`session_compact`** → unsupported (skipped; `PreInvocation` fires before
+  every model call and is not abused for compaction).
+- **`pre_tool_use` → `PreToolUse`** (grouped): maps matcher tokens
+  `write` → `write_file`, `edit` → `edit_file`, `bash` → `run_command`
+  (case-insensitive on `|`-delimited exact tokens; custom regexes stay
+  unchanged). Normalizes `toolCall.name` / `toolCall.args` (`Path`,
+  `CommandLine`) to the guard contract stdin JSON, honors
+  `mode: "log-only" | "enforce"` (plus fail-closed unattended when
+  `ADLC_RUN_ID` is set / fail-open attended), and always emits
+  `{"decision":"allow"}` or `{"decision":"deny","reason":"..."}` with exit
+  `0` (user/workspace `PreToolUse` fails open on non-zero exit).
+- **`file_edited` → `PostToolUse`** (grouped, default matcher
+  `write_file|edit_file`): returns `{}` because Antigravity `PostToolUse`
+  only accepts `{}` or `{"overwriteResult":"..."}` (it cannot inject nudges
+  directly).
+- **`session_end` → `Stop`** (flat): skips script execution when
+  `continuationActive === true` to prevent continuation loops, and always
+  emits `{"decision":"allow"}`.
+- **Working directory**: Antigravity runs hook commands with CWD set to
+  `.agents/`; generated commands invoke `node dispatcher.mjs ...` and the
+  dispatcher resolves `projectRoot` from `stdin.cwd` (falling back to the
+  parent directory of `.agents/`).
+
 ## Schema
 
 ```json
