@@ -217,24 +217,8 @@ function applyFilterValue(name, value, hasArg, argValue, rawFilter) {
 // ── Operators & namespace helpers ───────────────────────────────────────
 
 const INT_STR_RE = /^[+-]?\d+$/;
-const INT_ZERO_FRAC_RE = /^([+-]?\d+)\.0*$/;
 const FLOAT_STR_RE = /^[+-]?(?:(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)$/;
 const EXACT_DECIMAL_RE = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
-const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
-const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
-
-function parseExactInteger(value) {
-  if (typeof value === "number" && Number.isSafeInteger(value)) {
-    return BigInt(value);
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (INT_STR_RE.test(trimmed)) return BigInt(trimmed);
-    const zeroFrac = INT_ZERO_FRAC_RE.exec(trimmed);
-    if (zeroFrac) return BigInt(zeroFrac[1]);
-  }
-  return null;
-}
 
 function parseExactDecimal(value) {
   let text;
@@ -277,42 +261,6 @@ function compareExactDecimal(a, b) {
   return a.sign < 0 ? -cmp : cmp;
 }
 
-function coerceNumber(value) {
-  // Never coerce booleans to numbers (upstream #5629).
-  if (typeof value === "boolean") return value;
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (INT_STR_RE.test(trimmed)) {
-      const big = BigInt(trimmed);
-      if (big < MIN_SAFE_BIGINT || big > MAX_SAFE_BIGINT) return value;
-      return Number(big);
-    }
-    const zeroFrac = INT_ZERO_FRAC_RE.exec(trimmed);
-    if (zeroFrac) {
-      const big = BigInt(zeroFrac[1]);
-      if (big < MIN_SAFE_BIGINT || big > MAX_SAFE_BIGINT) return value;
-      return Number(big);
-    }
-    if (FLOAT_STR_RE.test(trimmed)) {
-      const parsed = parseFloat(trimmed);
-      return Number.isFinite(parsed) ? parsed : value;
-    }
-  }
-  return value;
-}
-
-function coerceNumericPair(left, right) {
-  if (typeof left === "boolean" || typeof right === "boolean") return [left, right];
-  // Compare integer pairs via BigInt so >53-bit ID strings never collide.
-  const il = parseExactInteger(left);
-  const ir = parseExactInteger(right);
-  if (il !== null && ir !== null) return [il, ir];
-  const cl = coerceNumber(left);
-  const cr = coerceNumber(right);
-  if (typeof cl === "number" && typeof cr === "number") return [cl, cr];
-  return [left, right];
-}
-
 // Both-sides-numeric equality matching ordering operators (#5310), while
 // refusing numeric-string vs boolean coercion (#5629).
 function safeEquals(a, b) {
@@ -322,18 +270,16 @@ function safeEquals(a, b) {
     const db = parseExactDecimal(b);
     if (da !== null && db !== null) return compareExactDecimal(da, db) === 0;
   }
-  const [l, r] = coerceNumericPair(a, b);
-  if (typeof l === "number" && typeof r === "number") return l === r;
-  if (Array.isArray(l) && Array.isArray(r)) {
-    return l.length === r.length && l.every((v, i) => safeEquals(v, r[i]));
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => safeEquals(v, b[i]));
   }
-  if (l !== null && typeof l === "object" && r !== null && typeof r === "object" &&
-      !Array.isArray(l) && !Array.isArray(r)) {
-    const ka = Object.keys(l);
-    const kb = Object.keys(r);
-    return ka.length === kb.length && ka.every((k) => Object.hasOwn(r, k) && safeEquals(l[k], r[k]));
+  if (a !== null && typeof a === "object" && b !== null && typeof b === "object" &&
+      !Array.isArray(a) && !Array.isArray(b)) {
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    return ka.length === kb.length && ka.every((k) => Object.hasOwn(b, k) && safeEquals(a[k], b[k]));
   }
-  return l === r;
+  return a === b;
 }
 
 function safeMembership(left, right, negate) {
@@ -361,13 +307,12 @@ function safeCompare(left, right, op) {
       if (op === "<=") return cmp <= 0;
     }
   }
-  const [l, r] = coerceNumericPair(left, right);
   try {
-    if (typeof l !== typeof r) return false;
-    if (op === ">") return l > r;
-    if (op === "<") return l < r;
-    if (op === ">=") return l >= r;
-    if (op === "<=") return l <= r;
+    if (typeof left !== typeof right) return false;
+    if (op === ">") return left > right;
+    if (op === "<") return left < right;
+    if (op === ">=") return left >= right;
+    if (op === "<=") return left <= right;
   } catch {
     return false;
   }
