@@ -218,7 +218,7 @@ function applyFilterValue(name, value, hasArg, argValue, rawFilter) {
 
 const INT_STR_RE = /^[+-]?\d+$/;
 const INT_ZERO_FRAC_RE = /^([+-]?\d+)\.0*$/;
-const FLOAT_STR_RE = /^[+-]?(\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d+[eE][+-]?\d+)$/;
+const FLOAT_STR_RE = /^[+-]?(?:(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)$/;
 const EXACT_DECIMAL_RE = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
@@ -237,8 +237,15 @@ function parseExactInteger(value) {
 }
 
 function parseExactDecimal(value) {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
+  let text;
+  if (typeof value === "string") {
+    text = value;
+  } else if (typeof value === "number" && Number.isFinite(value)) {
+    text = String(value);
+  } else {
+    return null;
+  }
+  const trimmed = text.trim();
   if (!INT_STR_RE.test(trimmed) && !FLOAT_STR_RE.test(trimmed)) return null;
   const match = EXACT_DECIMAL_RE.exec(trimmed);
   if (!match) return null;
@@ -310,7 +317,7 @@ function coerceNumericPair(left, right) {
 // refusing numeric-string vs boolean coercion (#5629).
 function safeEquals(a, b) {
   if (typeof a === "boolean" || typeof b === "boolean") return a === b;
-  if (typeof a === "string" && typeof b === "string") {
+  if (typeof a === "string" || typeof b === "string") {
     const da = parseExactDecimal(a);
     const db = parseExactDecimal(b);
     if (da !== null && db !== null) return compareExactDecimal(da, db) === 0;
@@ -343,7 +350,7 @@ function safeMembership(left, right, negate) {
 
 function safeCompare(left, right, op) {
   if (typeof left === "boolean" || typeof right === "boolean") return false;
-  if (typeof left === "string" && typeof right === "string") {
+  if (typeof left === "string" || typeof right === "string") {
     const dl = parseExactDecimal(left);
     const dr = parseExactDecimal(right);
     if (dl !== null && dr !== null) {

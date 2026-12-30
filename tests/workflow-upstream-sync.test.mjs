@@ -157,6 +157,37 @@ test("expressions: >53-bit integer strings and overflowing exponent strings stay
   assert.equal(evaluateExpression('{{ "1e500" < "1e1000" }}', {}), true);
   assert.equal(evaluateExpression('{{ "-0.0" == "0" }}', {}), true);
   assert.equal(evaluateExpression('{{ "9007199254740993.0" in ["9007199254740992.0"] }}', {}), false);
+  // Trailing-dot and leading-dot scientific strings match lexer NUMBER_RE.
+  assert.equal(evaluateExpression('{{ "1.e5" == "100000" }}', {}), true);
+  assert.equal(evaluateExpression('{{ ".5e2" == "50" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "-1.e5" == "-100000" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "+1.e-2" == "0.01" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "-.5e2" == "-50" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "+.5e+2" == "50" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "1.e5" == 100000 }}', {}), true);
+  assert.equal(evaluateExpression('{{ ".5e2" == 50 }}', {}), true);
+  // Mixed string-vs-number comparisons stay exact for finite JS numbers.
+  const mixed = { inputs: { a: "9007199254740992.5", b: 9007199254740992 } };
+  assert.equal(evaluateExpression("{{ inputs.a == inputs.b }}", mixed), false);
+  assert.equal(evaluateExpression("{{ inputs.b == inputs.a }}", mixed), false);
+  assert.equal(evaluateExpression("{{ inputs.a > inputs.b }}", mixed), true);
+  assert.equal(evaluateExpression("{{ inputs.b < inputs.a }}", mixed), true);
+  assert.equal(evaluateExpression('{{ "1e-999999999" == 0 }}', {}), false);
+  assert.equal(evaluateExpression('{{ 0 == "1e-999999999" }}', {}), false);
+  assert.equal(evaluateExpression('{{ "1e-999999999" > 0 }}', {}), true);
+  assert.equal(evaluateExpression('{{ 0 < "1e-999999999" }}', {}), true);
+  assert.equal(evaluateExpression('{{ 0 == "-0.0" }}', {}), true);
+  assert.equal(evaluateExpression('{{ "-0.0" == 0 }}', {}), true);
+  assert.equal(evaluateExpression('{{ inputs.z == "-0.0" }}', { inputs: { z: -0 } }), true);
+  assert.equal(evaluateExpression('{{ "0.0000001" == inputs.n }}', { inputs: { n: 1e-7 } }), true);
+  assert.equal(evaluateExpression('{{ "1e500" == 1e500 }}', {}), false);
+  assert.equal(evaluateExpression('{{ 1e500 == "1e500" }}', {}), false);
+  assert.equal(evaluateExpression('{{ "1e500" == inputs.inf }}', { inputs: { inf: Infinity } }), false);
+  assert.equal(evaluateExpression('{{ inputs.ninf == "-1e500" }}', { inputs: { ninf: -Infinity } }), false);
+  assert.equal(evaluateExpression('{{ "nan" == NaN }}', {}), false);
+  assert.equal(evaluateExpression('{{ NaN == "nan" }}', {}), false);
+  assert.equal(evaluateExpression('{{ inputs.s == inputs.n }}', { inputs: { s: "nan", n: NaN } }), false);
+  assert.equal(evaluateExpression('{{ inputs.n == inputs.s }}', { inputs: { s: "nan", n: NaN } }), false);
 });
 
 test("expressions: multi-arg filter calls rejected while list literal args work (#3893)", () => {
@@ -300,7 +331,14 @@ steps:
       return origAppend.call(this, entry);
     };
     const failDef = engine.loadWorkflow(failWfPath);
-    await assert.rejects(() => engine.execute(failDef, {}, "logfail2", STEP_REGISTRY), /disk full on fail log/);
+    await assert.rejects(
+      () => engine.execute(failDef, {}, "logfail2", STEP_REGISTRY),
+      (err) => {
+        assert.match(err.message, /disk full on fail log/);
+        assert.deepEqual(err.adlcRun, { runId: "logfail2", status: RunStatus.FAILED });
+        return true;
+      },
+    );
     const failState = JSON.parse(readFileSync(join(dir, ".adlc", "workflows", "runs", "logfail2", "state.json"), "utf-8"));
     assert.equal(failState.status, RunStatus.FAILED);
     assert.equal(
@@ -337,7 +375,14 @@ steps:
       if (entry.event === "resume_failed") throw new Error("disk full on resume_failed log");
       return origAppend.call(this, entry);
     };
-    await assert.rejects(() => engine.resume("reslog2", null, STEP_REGISTRY), /disk full on resume_failed log/);
+    await assert.rejects(
+      () => engine.resume("reslog2", null, STEP_REGISTRY),
+      (err) => {
+        assert.match(err.message, /disk full on resume_failed log/);
+        assert.deepEqual(err.adlcRun, { runId: "reslog2", status: RunStatus.FAILED });
+        return true;
+      },
+    );
     const resFailState = JSON.parse(readFileSync(join(resFailDir, "state.json"), "utf-8"));
     assert.equal(resFailState.status, RunStatus.FAILED);
     assert.equal(existsSync(join(resFailDir, "lease.json")), false, "lease.json must be released when resume_failed appendLog throws");

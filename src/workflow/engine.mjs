@@ -874,7 +874,11 @@ export class WorkflowEngine {
       state.error = String(exc?.message ?? exc);
       try {
         await state.save();
-        await state.appendLog({ event: "workflow_failed", error: state.error });
+        try {
+          await state.appendLog({ event: "workflow_failed", error: state.error });
+        } catch (logErr) {
+          throw markRunFailed(logErr, state);
+        }
       } finally {
         this.finishSession(state, lease);
       }
@@ -1022,7 +1026,11 @@ export class WorkflowEngine {
       state.error = String(exc?.message ?? exc);
       try {
         await state.save();
-        await state.appendLog({ event: "resume_failed", error: state.error });
+        try {
+          await state.appendLog({ event: "resume_failed", error: state.error });
+        } catch (logErr) {
+          throw markRunFailed(logErr, state);
+        }
       } finally {
         this.finishSession(state, lease);
       }
