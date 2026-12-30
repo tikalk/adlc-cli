@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "run_id": "8a4a3978",
+  "workflow_id": "factory",
+  "issue_ref": null,
+  "repository": {
+    "remote": "https://github.com/tikalk/adlc-cli",
+    "branch": "HEAD",
+    "run_start_sha": "2578356038efda58f65d5979cc2f1d108744f779",
+    "head_sha": "2578356038efda58f65d5979cc2f1d108744f779"
+  },
+  "agent": {
+    "id": null,
+    "session_id": null,
+    "parent_session_id": null
+  },
+  "model": {
+    "name": null,
+    "route": null
+  },
+  "container": {
+    "image_digest": null
+  },
+  "config": {
+    "skill_lock_hash": null,
+    "mcp_config_hash": null
+  },
+  "created_at": "2026-12-30T20:30:18.794Z",
+  "updated_at": "2026-12-30T20:30:20.363Z",
+  "finished_at": "2026-12-30T20:30:20.367Z",
+  "outcome": "failed",
+  "gateway_cost": null,
+  "retention_class": "full",
+  "workload_class": "unknown",
+  "trace_pruned": false
+}
