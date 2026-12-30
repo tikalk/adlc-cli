@@ -1261,10 +1261,30 @@ const ANTIGRAVITY_TOOL_MAP = {
   bash: "run_command",
 };
 
-function shellQuote(value) {
+const ANTIGRAVITY_SAFE_TOKEN = /^[A-Za-z0-9_./:-]+$/;
+const ANTIGRAVITY_SAFE_PATH = /^[A-Za-z0-9_./: -]+$/;
+const ANTIGRAVITY_UNSAFE_CHARS = /[\x00-\x1f\x7f%!^"'`$\\&|<>;()]/;
+
+function formatAntigravityToken(value, label, allowSpaces = false) {
   const str = String(value);
-  if (/^[A-Za-z0-9_./:-]+$/.test(str)) return str;
-  return `'${str.replace(/'/g, "'\\''")}'`;
+  if (!str) {
+    throw new Error(`Unsafe Antigravity hook ${label}: empty value`);
+  }
+  if (ANTIGRAVITY_UNSAFE_CHARS.test(str)) {
+    throw new Error(`Unsafe Antigravity hook ${label}: ${JSON.stringify(str)}`);
+  }
+  if (!allowSpaces) {
+    if (!ANTIGRAVITY_SAFE_TOKEN.test(str)) {
+      throw new Error(`Unsafe Antigravity hook ${label}: ${JSON.stringify(str)}`);
+    }
+    return str;
+  }
+  if (!ANTIGRAVITY_SAFE_PATH.test(str)) {
+    throw new Error(`Unsafe Antigravity hook ${label}: ${JSON.stringify(str)}`);
+  }
+  // Safe in both POSIX sh -c and Windows cmd /c once metacharacters and
+  // control characters are rejected above.
+  return str.includes(" ") ? `"${str}"` : str;
 }
 
 function mapAntigravityMatcher(matcher, canonicalEvent) {
@@ -1280,18 +1300,25 @@ function mapAntigravityMatcher(matcher, canonicalEvent) {
     .join("|");
 }
 
-function buildAntigravityCommand(canonicalEvent, handler, skillsDir, agentConfig) {
+export function buildAntigravityCommand(canonicalEvent, handler, skillsDir, agentConfig) {
   const timeout = handler.timeout || 60;
   const effectiveSkillsDir = skillsDir || ".agents/skills";
   const envelope = resolveEnvelope(agentConfig, canonicalEvent);
   // Antigravity runs hook commands with CWD set to the directory containing
-  // hooks.json (.agents/), so reference dispatcher.mjs relative to .agents/.
-  const args = ["dispatcher.mjs", canonicalEvent, handler.skill, effectiveSkillsDir, String(timeout)];
-  if (envelope) args.push(envelope);
+  // hooks.json (.agents/) via sh -c (Unix) or cmd /c (Windows). Validate every
+  // token against a cross-platform allowlist so zero injection is possible.
+  const tokens = [
+    formatAntigravityToken("dispatcher.mjs", "script"),
+    formatAntigravityToken(canonicalEvent, "event"),
+    formatAntigravityToken(handler.skill, "skill"),
+    formatAntigravityToken(effectiveSkillsDir, "skillsDir", true),
+    formatAntigravityToken(timeout, "timeout"),
+  ];
+  if (envelope) tokens.push(formatAntigravityToken(envelope, "envelope"));
   if (canonicalEvent === "pre_tool_use") {
-    args.push(handler.mode === "enforce" ? "enforce" : "log-only");
+    tokens.push(formatAntigravityToken(handler.mode === "enforce" ? "enforce" : "log-only", "mode"));
   }
-  return "node " + args.map(shellQuote).join(" ");
+  return "node " + tokens.join(" ");
 }
 
 function buildAntigravityHookSpec(resolvedEvents, skillsDir, agentConfig) {
@@ -1300,10 +1327,13 @@ function buildAntigravityHookSpec(resolvedEvents, skillsDir, agentConfig) {
     const nativeEvent = agentConfig.canonical_to_native[canonicalEvent];
     if (!nativeEvent) continue;
     for (const h of handlers) {
+      const timeoutSec = h.timeout || 60;
       const entry = {
         type: "command",
         command: buildAntigravityCommand(canonicalEvent, h, skillsDir, agentConfig),
-        timeout: nativeTimeout(agentConfig, h.timeout || 60),
+        // +5s buffer lets dispatcher.mjs handle child timeout and emit an
+        // unattended deny verdict before Antigravity kills the hook process.
+        timeout: nativeTimeout(agentConfig, timeoutSec + 5),
       };
       if (!spec[nativeEvent]) spec[nativeEvent] = [];
       if (ANTIGRAVITY_FLAT_EVENTS.has(nativeEvent)) {

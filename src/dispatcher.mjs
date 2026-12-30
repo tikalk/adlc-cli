@@ -63,13 +63,24 @@ function main() {
   const payload = readPayload();
   const parsedPayload = parseJsonObject(payload);
 
+  // Fail closed when unattended+enforce if Antigravity PreToolUse stdin is
+  // invalid JSON or missing a valid toolCall object with a string name.
+  if (envelope === "antigravity-pre-tool-use") {
+    const tc = parsedPayload && parsedPayload.toolCall;
+    if (!parsedPayload || !tc || typeof tc !== "object" || Array.isArray(tc) || typeof tc.name !== "string" || !tc.name.trim()) {
+      process.stderr.write("dispatcher: pre_tool_use received invalid JSON or missing toolCall\n");
+      emitAntigravityPreToolUse("", true, mode);
+      process.exit(0);
+    }
+  }
+
   // Guard against Stop continuation loops before running any script.
   if (envelope === "antigravity-stop" && parsedPayload && parsedPayload.continuationActive === true) {
     writeStdout(JSON.stringify({ decision: "allow" }) + "\n");
     process.exit(0);
   }
 
-  const projectRoot = resolveProjectRoot(parsedPayload, envelope);
+  const projectRoot = resolveProjectRoot(parsedPayload, envelope, skillsDirArg);
   const skillsDir = skillsDirArg
     ? resolve(projectRoot, skillsDirArg)
     : findSkillsDir(projectRoot);
@@ -397,19 +408,35 @@ function findSkill(skillsDir, skillName) {
   return null;
 }
 
-function resolveProjectRoot(parsedPayload, envelope) {
+function resolveProjectRoot(parsedPayload, envelope, skillsDirArg) {
   // Antigravity invokes hook commands with CWD = directory containing hooks.json
   // (.agents/) while passing the workspace working directory in stdin.cwd.
+  // When stdin.cwd is a subdirectory lacking the skills directory, fall back to
+  // the parent directory of .agents/ if it contains the skills directory.
+  const fallbackRoot = findProjectRoot();
   if (isAntigravityEnvelope(envelope) && parsedPayload && typeof parsedPayload.cwd === "string" && isAbsolute(parsedPayload.cwd)) {
     try {
       if (existsSync(parsedPayload.cwd) && statSync(parsedPayload.cwd).isDirectory()) {
-        return resolve(parsedPayload.cwd);
+        const candidateRoot = resolve(parsedPayload.cwd);
+        const candidateSkillsDir = skillsDirArg
+          ? resolve(candidateRoot, skillsDirArg)
+          : findSkillsDir(candidateRoot);
+        if (candidateSkillsDir && existsSync(candidateSkillsDir)) {
+          return candidateRoot;
+        }
+        const fallbackSkillsDir = skillsDirArg
+          ? resolve(fallbackRoot, skillsDirArg)
+          : findSkillsDir(fallbackRoot);
+        if (fallbackSkillsDir && existsSync(fallbackSkillsDir)) {
+          return fallbackRoot;
+        }
+        return candidateRoot;
       }
     } catch {
       // Fall back to dispatcher location below.
     }
   }
-  return findProjectRoot();
+  return fallbackRoot;
 }
 
 function findProjectRoot() {
