@@ -184,6 +184,14 @@ test("expressions: >53-bit integer strings and overflowing exponent strings stay
   assert.equal(evaluateExpression('{{ 1e500 == "1e500" }}', {}), false);
   assert.equal(evaluateExpression('{{ "1e500" == inputs.inf }}', { inputs: { inf: Infinity } }), false);
   assert.equal(evaluateExpression('{{ inputs.ninf == "-1e500" }}', { inputs: { ninf: -Infinity } }), false);
+  // Non-finite JS numbers never coerce against numeric strings in ordering either.
+  assert.equal(evaluateExpression('{{ "10" < inputs.inf }}', { inputs: { inf: Infinity } }), false);
+  assert.equal(evaluateExpression('{{ inputs.inf > "10" }}', { inputs: { inf: Infinity } }), false);
+  assert.equal(evaluateExpression('{{ "10" <= inputs.inf }}', { inputs: { inf: Infinity } }), false);
+  assert.equal(evaluateExpression('{{ "10" > inputs.ninf }}', { inputs: { ninf: -Infinity } }), false);
+  assert.equal(evaluateExpression('{{ inputs.ninf < "10" }}', { inputs: { ninf: -Infinity } }), false);
+  assert.equal(evaluateExpression('{{ "10" >= inputs.ninf }}', { inputs: { ninf: -Infinity } }), false);
+  assert.equal(evaluateExpression("{{ 10 < inputs.inf }}", { inputs: { inf: Infinity } }), true);
   assert.equal(evaluateExpression('{{ "nan" == NaN }}', {}), false);
   assert.equal(evaluateExpression('{{ NaN == "nan" }}', {}), false);
   assert.equal(evaluateExpression('{{ inputs.s == inputs.n }}', { inputs: { s: "nan", n: NaN } }), false);

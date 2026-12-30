@@ -294,6 +294,7 @@ function safeMembership(left, right, negate) {
   return negate ? !contained : contained;
 }
 
+// Non-finite JS numbers (NaN, ±Infinity) never coerce against numeric strings in equality or ordering.
 function safeCompare(left, right, op) {
   if (typeof left === "boolean" || typeof right === "boolean") return false;
   if (typeof left === "string" || typeof right === "string") {
