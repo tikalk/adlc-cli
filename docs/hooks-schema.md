@@ -75,6 +75,9 @@ remain). No non-schema marker keys are written because Antigravity parses
   `update`, and `remove` skip command-file operations when `commands_dir` is
   `null` while still installing, regenerating, and removing `.agents/hooks.json`
   and `.agents/dispatcher.mjs`.
+- **Global installs (`-g`)**: `~/.gemini/config/skills` is rejected by
+  `buildAntigravityCommand` because `~` is outside `ANTIGRAVITY_SAFE_PATH` (and
+  `dispatcher.mjs` does not `expandTilde`).
 
 ## Schema
 

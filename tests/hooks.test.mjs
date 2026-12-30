@@ -1279,18 +1279,21 @@ describe("CLI: skills add | update | remove -a antigravity (commands_dir: null)"
       );
 
       // Stub npx copies the fixture skills dir into .agents/skills.
-      const npxStub = join(binDir, "npx");
-      writeFileSync(
-        npxStub,
-        `#!/usr/bin/env node
-const { cpSync, mkdirSync } = require("node:fs");
+      const stubBody = `const { cpSync, mkdirSync } = require("node:fs");
 const { join } = require("node:path");
 mkdirSync(join(process.cwd(), ".agents", "skills"), { recursive: true });
 cpSync(${JSON.stringify(join(src, "skills"))}, join(process.cwd(), ".agents", "skills"), { recursive: true });
-`,
-        "utf-8",
-      );
-      chmodSync(npxStub, 0o755);
+`;
+      if (process.platform === "win32") {
+        // spawnNpxSync runs via cmd.exe on Windows, which skips extensionless shebangs.
+        const stubJs = join(binDir, "npx-stub.cjs");
+        writeFileSync(stubJs, stubBody, "utf-8");
+        writeFileSync(join(binDir, "npx.cmd"), `@echo off\r\n"${process.execPath}" "${stubJs}" %*\r\n`, "utf-8");
+      } else {
+        const npxStub = join(binDir, "npx");
+        writeFileSync(npxStub, `#!/usr/bin/env node\n${stubBody}`, "utf-8");
+        chmodSync(npxStub, 0o755);
+      }
       const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH || ""}` };
 
       // add
