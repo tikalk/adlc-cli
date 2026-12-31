@@ -167,60 +167,64 @@ export async function cmdAdd(args, flags) {
 
     const commandsDir = agent.commands_dir;
     if (!commandsDir) {
-      item(`No commands directory for ${agentKey} — use --commands-dir`, {
-        glyph: sym.info,
-        color: "yellow",
-      });
-      continue;
-    }
+      item(
+        getHookAgentConfig(agentKey)
+          ? `No commands directory for ${agentKey} — skipping command generation`
+          : `No commands directory for ${agentKey} — use --commands-dir`,
+        {
+          glyph: sym.info,
+          color: "yellow",
+        },
+      );
+    } else {
+      const absCommandsDir = resolve(projectRoot, expandTilde(commandsDir));
+      mkdirSync(absCommandsDir, { recursive: true });
 
-    const absCommandsDir = resolve(projectRoot, expandTilde(commandsDir));
-    mkdirSync(absCommandsDir, { recursive: true });
-
-    let generated = 0;
-    let referenceSkipped = 0;
-    let unsafeSkipped = 0;
-    for (const skill of filtered) {
-      if (isReferenceOnly(skill)) {
-        referenceSkipped++;
-        continue;
+      let generated = 0;
+      let referenceSkipped = 0;
+      let unsafeSkipped = 0;
+      for (const skill of filtered) {
+        if (isReferenceOnly(skill)) {
+          referenceSkipped++;
+          continue;
+        }
+        let filename;
+        let filepath;
+        try {
+          assertSafeSkillName(skill.name, prefix);
+          filename = commandFilename(skill, agent, { prefix });
+          filepath = resolveCommandPath(absCommandsDir, filename);
+        } catch (e) {
+          unsafeSkipped++;
+          item(`Skipped unsafe skill name "${skill.name}" (${e.message})`, { glyph: sym.failure, color: "red" });
+          continue;
+        }
+        const content = generateCommand(skill, agent, { mode, prefix, source });
+        writeFileSync(filepath, content, "utf-8");
+        generated++;
       }
-      let filename;
-      let filepath;
-      try {
-        assertSafeSkillName(skill.name, prefix);
-        filename = commandFilename(skill, agent, { prefix });
-        filepath = resolveCommandPath(absCommandsDir, filename);
-      } catch (e) {
-        unsafeSkipped++;
-        item(`Skipped unsafe skill name "${skill.name}" (${e.message})`, { glyph: sym.failure, color: "red" });
-        continue;
+      item(`Generated ${generated} command file(s) in ${commandsDir}`, {
+        glyph: sym.success,
+        color: "green",
+      });
+      if (unsafeSkipped > 0) {
+        item(`Skipped ${unsafeSkipped} unsafe skill name(s) (possible path traversal — nothing written)`, {
+          glyph: sym.failure,
+          color: "red",
+        });
       }
-      const content = generateCommand(skill, agent, { mode, prefix, source });
-      writeFileSync(filepath, content, "utf-8");
-      generated++;
-    }
-    item(`Generated ${generated} command file(s) in ${commandsDir}`, {
-      glyph: sym.success,
-      color: "green",
-    });
-    if (unsafeSkipped > 0) {
-      item(`Skipped ${unsafeSkipped} unsafe skill name(s) (possible path traversal — nothing written)`, {
-        glyph: sym.failure,
-        color: "red",
-      });
-    }
-    if (unsafeSkipped > 0) {
-      // Fail closed: an unsafe third-party skill name means the install is
-      // not trustworthy — report it as a hard failure so automation notices.
-      failure(`skills add failed for ${agentKey}: ${unsafeSkipped} unsafe skill name(s) skipped`);
-      return 1;
-    }
-    if (referenceSkipped > 0) {
-      item(`Skipped ${referenceSkipped} reference-only skill(s) (no command file)`, {
-        glyph: sym.info,
-        color: "gray",
-      });
+      if (unsafeSkipped > 0) {
+        // Fail closed: an unsafe third-party skill name means the install is
+        // not trustworthy — report it as a hard failure so automation notices.
+        failure(`skills add failed for ${agentKey}: ${unsafeSkipped} unsafe skill name(s) skipped`);
+        return 1;
+      }
+      if (referenceSkipped > 0) {
+        item(`Skipped ${referenceSkipped} reference-only skill(s) (no command file)`, {
+          glyph: sym.info,
+          color: "gray",
+        });
+      }
     }
 
     const agentHookConfig = getHookAgentConfig(agentKey);
@@ -371,75 +375,81 @@ export async function cmdUpdate(args, flags) {
     if (skills.length === 0) continue;
 
     const commandsDir = agent.commands_dir;
-    if (!commandsDir) continue;
+    const agentHookConfig = getHookAgentConfig(agentKey);
+    if (!commandsDir && !agentHookConfig) continue;
 
-    const absCommandsDir = resolve(projectRoot, expandTilde(commandsDir));
-    mkdirSync(absCommandsDir, { recursive: true });
-    let updated = 0;
-    let skipped = 0;
-    let unsafeSkipped = 0;
+    if (commandsDir) {
+      const absCommandsDir = resolve(projectRoot, expandTilde(commandsDir));
+      mkdirSync(absCommandsDir, { recursive: true });
+      let updated = 0;
+      let skipped = 0;
+      let unsafeSkipped = 0;
 
-    for (const skill of skills) {
-      let filename;
-      let filepath;
-      try {
-        assertSafeSkillName(skill.name, prefix);
-        filename = commandFilename(skill, agent, { prefix });
-        filepath = resolveCommandPath(absCommandsDir, filename);
-      } catch (e) {
-        unsafeSkipped++;
-        item(`Skipped unsafe skill name "${skill.name}" (${e.message})`, { glyph: sym.failure, color: "red" });
-        continue;
-      }
-      if (isReferenceOnly(skill)) {
-        if (!existsSync(filepath)) continue; // nothing to clean up — not a skip
-        if (isGenerated(readFileSync(filepath, "utf-8"))) {
-          rmSync(filepath);
-          updated++;
-        } else {
-          skipped++;
+      for (const skill of skills) {
+        let filename;
+        let filepath;
+        try {
+          assertSafeSkillName(skill.name, prefix);
+          filename = commandFilename(skill, agent, { prefix });
+          filepath = resolveCommandPath(absCommandsDir, filename);
+        } catch (e) {
+          unsafeSkipped++;
+          item(`Skipped unsafe skill name "${skill.name}" (${e.message})`, { glyph: sym.failure, color: "red" });
+          continue;
         }
-        continue;
-      }
+        if (isReferenceOnly(skill)) {
+          if (!existsSync(filepath)) continue; // nothing to clean up — not a skip
+          if (isGenerated(readFileSync(filepath, "utf-8"))) {
+            rmSync(filepath);
+            updated++;
+          } else {
+            skipped++;
+          }
+          continue;
+        }
 
-      if (existsSync(filepath)) {
-        const existing = readFileSync(filepath, "utf-8");
-        if (isGenerated(existing)) {
+        if (existsSync(filepath)) {
+          const existing = readFileSync(filepath, "utf-8");
+          if (isGenerated(existing)) {
+            const content = generateCommand(skill, agent, { mode, prefix, source: "upgrade" });
+            writeFileSync(filepath, content, "utf-8");
+            updated++;
+          } else {
+            skipped++;
+          }
+        } else {
           const content = generateCommand(skill, agent, { mode, prefix, source: "upgrade" });
           writeFileSync(filepath, content, "utf-8");
           updated++;
-        } else {
-          skipped++;
         }
-      } else {
-        const content = generateCommand(skill, agent, { mode, prefix, source: "upgrade" });
-        writeFileSync(filepath, content, "utf-8");
-        updated++;
+      }
+
+      out("");
+      out(combine(style("▸", ACCENT), ' ', style(`${agent.name} (${agentKey})`, "bold")));
+      item(`${updated} updated, ${skipped} user-modified (skipped)`, {
+        glyph: sym.success,
+        color: "green",
+      });
+      if (unsafeSkipped > 0) {
+        item(`Skipped ${unsafeSkipped} unsafe skill name(s) (possible path traversal — nothing written)`, {
+          glyph: sym.failure,
+          color: "red",
+        });
+        failure(`skills update failed for ${agentKey}: ${unsafeSkipped} unsafe skill name(s) skipped`);
+        return 1;
       }
     }
 
-    out("");
-    out(combine(style("▸", ACCENT), ' ', style(`${agent.name} (${agentKey})`, "bold")));
-    item(`${updated} updated, ${skipped} user-modified (skipped)`, {
-      glyph: sym.success,
-      color: "green",
-    });
-    if (unsafeSkipped > 0) {
-      item(`Skipped ${unsafeSkipped} unsafe skill name(s) (possible path traversal — nothing written)`, {
-        glyph: sym.failure,
-        color: "red",
-      });
-      failure(`skills update failed for ${agentKey}: ${unsafeSkipped} unsafe skill name(s) skipped`);
-      return 1;
-    }
-
-    const agentHookConfig = getHookAgentConfig(agentKey);
     if (agentHookConfig) {
       const localManifest = readLocalHooksManifest(projectRoot);
       if (localManifest && localManifest.hooks) {
         const resolvedHooks = resolveHooks(localManifest, agentHookConfig);
         const hookCount = Object.keys(resolvedHooks).length;
         if (hookCount > 0) {
+          if (!commandsDir) {
+            out("");
+            out(combine(style("▸", ACCENT), ' ', style(`${agent.name} (${agentKey})`, "bold")));
+          }
           installDispatcher(projectRoot);
           const skillsDir2 = isGlobal ? agent.global_skills_dir : agent.skills_dir;
           installHooks(agentKey, projectRoot, resolvedHooks, skillsDir2);
@@ -462,20 +472,24 @@ export async function cmdRemove(args, flags) {
     if (!agent) continue;
 
     const commandsDir = agent.commands_dir;
-    if (!commandsDir) continue;
-
-    const absCommandsDir = resolve(projectRoot, expandTilde(commandsDir));
-    const removed = removeGeneratedCommands(absCommandsDir);
-
-    if (removed > 0) {
-      out("");
-      out(combine(style("▸", ACCENT), ' ', style(`${agent.name} (${agentKey})`, "bold")));
-      item(`removed ${removed} command file(s)`, { glyph: sym.success, color: "green" });
+    let removed = 0;
+    if (commandsDir) {
+      const absCommandsDir = resolve(projectRoot, expandTilde(commandsDir));
+      removed = removeGeneratedCommands(absCommandsDir);
+      if (removed > 0) {
+        out("");
+        out(combine(style("▸", ACCENT), ' ', style(`${agent.name} (${agentKey})`, "bold")));
+        item(`removed ${removed} command file(s)`, { glyph: sym.success, color: "green" });
+      }
     }
 
     if (getHookAgentConfig(agentKey)) {
       const hookResult = removeHooks(agentKey, projectRoot);
       if (hookResult) {
+        if (removed === 0 && hookResult.action !== "no-hooks") {
+          out("");
+          out(combine(style("▸", ACCENT), ' ', style(`${agent.name} (${agentKey})`, "bold")));
+        }
         if (hookResult.action === "deleted") {
           const path = join(projectRoot, hookResult.path);
           if (existsSync(path)) rmSync(path);

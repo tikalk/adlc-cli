@@ -4,14 +4,18 @@
 // This file is COPIED to <project>/.agents/dispatcher.mjs by adlc-cli.
 // It is self-contained (zero runtime deps) and survives CLI uninstall.
 //
-// Usage: node .agents/dispatcher.mjs <event> <skill> <skills_dir> [timeout] [envelope]
+// Usage: node .agents/dispatcher.mjs <event> <skill> <skills_dir> [timeout] [envelope] [mode]
 //   event       — canonical event name (session_start, user_prompt_submit, ...)
 //   skill       — skill name (matches SKILL.md frontmatter `name`)
 //   skills_dir  — project-relative skills directory (e.g. .agents/skills)
 //   timeout     — per-handler timeout in seconds (default 60)
 //   envelope    — stdout wrapper for the agent's context-injection protocol:
 //                 "hookSpecificOutput" | "additionalContext" |
-//                 "additional_context" | "suppress" (default: plain passthrough)
+//                 "additional_context" | "suppress" |
+//                 "antigravity-session-start" | "antigravity-pre-tool-use" |
+//                 "antigravity-post-tool-use" | "antigravity-stop"
+//                 (default: plain passthrough)
+//   mode        — optional pre_tool_use policy mode ("enforce" | "log-only")
 //
 // Payload is read from stdin (JSON for user_prompt_submit, "{}" otherwise).
 // Output goes to stdout → captured by the agent's native hook → injected as
@@ -38,30 +42,58 @@ const MAX_STDIN_BYTES = 1024 * 1024; // 1 MiB
 
 const BODY_INJECTION_EVENTS = new Set(["session_start", "session_compact", "user_prompt_submit"]);
 
+const ANTIGRAVITY_ENVELOPES = new Set([
+  "antigravity-session-start",
+  "antigravity-pre-tool-use",
+  "antigravity-post-tool-use",
+  "antigravity-stop",
+]);
+
 function main() {
-  const [,, event, skillName, skillsDirArg, timeoutArg, envelopeArg] = process.argv;
+  const [,, event, skillName, skillsDirArg, timeoutArg, envelopeArg, modeArg] = process.argv;
+  const envelope = parseEnvelope(envelopeArg);
+  const mode = modeArg === "enforce" ? "enforce" : "log-only";
 
   if (!event || !skillName) {
     process.stderr.write("dispatcher: missing event or skill name\n");
-    process.exit(0); // fail-open for lifecycle events
+    exitEnvelopeFallback(envelope, mode); // fail-open for lifecycle events
   }
 
   const timeout = parseTimeout(timeoutArg);
-  const envelope = parseEnvelope(envelopeArg);
-  const projectRoot = findProjectRoot();
+  const payload = readPayload();
+  const parsedPayload = parseJsonObject(payload);
+
+  // Fail closed when unattended+enforce if Antigravity PreToolUse stdin is
+  // invalid JSON or missing a valid toolCall object with a string name.
+  if (envelope === "antigravity-pre-tool-use") {
+    const tc = parsedPayload && parsedPayload.toolCall;
+    if (!parsedPayload || !tc || typeof tc !== "object" || Array.isArray(tc) || typeof tc.name !== "string" || !tc.name.trim()) {
+      process.stderr.write("dispatcher: pre_tool_use received invalid JSON or missing toolCall\n");
+      emitAntigravityPreToolUse("", true, mode);
+      process.exit(0);
+    }
+  }
+
+  // Guard against Stop continuation loops before running any script.
+  if (envelope === "antigravity-stop" && parsedPayload && parsedPayload.continuationActive === true) {
+    writeStdout(JSON.stringify({ decision: "allow" }) + "\n");
+    process.exit(0);
+  }
+
+  const projectRoot = resolveProjectRoot(parsedPayload, envelope, skillsDirArg);
   const skillsDir = skillsDirArg
     ? resolve(projectRoot, skillsDirArg)
     : findSkillsDir(projectRoot);
 
   if (!skillsDir || !existsSync(skillsDir)) {
     process.stderr.write(`dispatcher: skills directory not found\n`);
-    process.exit(0); // fail-open
+    exitEnvelopeFallback(envelope, mode);
   }
 
   const skillPath = findSkill(skillsDir, skillName);
   if (!skillPath) {
     process.stderr.write(`dispatcher: skill "${skillName}" not found in ${skillsDir}\n`);
-    process.exit(0); // fail-open
+    exitEnvelopeFallback(envelope, mode);
   }
 
   let content;
@@ -69,10 +101,10 @@ function main() {
     content = readFileSync(skillPath, "utf-8");
   } catch {
     process.stderr.write(`dispatcher: skill "${skillName}" is unreadable — skipping\n`);
-    process.exit(0); // fail-open
+    exitEnvelopeFallback(envelope, mode);
   }
   const { frontmatter, body } = parseFrontmatter(content);
-  const payload = readPayload();
+  const childPayload = normalizePayloadForEnvelope(payload, parsedPayload, envelope);
 
   // Path 1: script execution (spec-kit model) — applies to ALL events.
   if (frontmatter && frontmatter.scripts) {
@@ -80,7 +112,7 @@ function main() {
     if (argv) {
       try {
         const result = spawnSync(argv[0], argv.slice(1), {
-          input: payload,
+          input: childPayload,
           encoding: "utf-8",
           timeout: timeout * 1000,
           cwd: projectRoot,
@@ -88,14 +120,29 @@ function main() {
           // scripts (e.g. team-boot) can branch without payload sniffing.
           env: { ...process.env, ADLC_EVENT: event },
         });
-        if (result.stdout) writeOutput(result.stdout, envelope);
+        if (envelope === "antigravity-pre-tool-use") {
+          const childFailed = Boolean(result.error) || result.status !== 0;
+          if (result.error) {
+            process.stderr.write(`dispatcher: script error: ${result.error.message}\n`);
+          }
+          if (result.stderr && (childFailed || /WARNING/i.test(result.stderr))) {
+            process.stderr.write(result.stderr);
+          }
+          emitAntigravityPreToolUse(result.stdout || "", childFailed, mode);
+          process.exit(0);
+        }
         if (result.status !== 0 && result.stderr) {
           process.stderr.write(result.stderr);
         }
+        if (isAntigravityEnvelope(envelope)) {
+          writeOutput(result.stdout || "", envelope);
+          process.exit(0);
+        }
+        if (result.stdout) writeOutput(result.stdout, envelope);
         process.exit(result.status || 0);
       } catch (e) {
         process.stderr.write(`dispatcher: script error: ${e.message}\n`);
-        process.exit(0); // fail-open
+        exitEnvelopeFallback(envelope, mode);
       }
     }
     // Script declared but unresolvable — fall through to body if applicable.
@@ -109,7 +156,7 @@ function main() {
       // substitutes U+FFFD, so injecting the body would push mojibake into
       // the agent's context. Skip instead — fail-open, with a warning.
       process.stderr.write(`dispatcher: skill "${skillName}" is not valid UTF-8 — skipping body injection\n`);
-      process.exit(0);
+      exitEnvelopeFallback(envelope, mode);
     }
     writeOutput(body, envelope);
     process.exit(0);
@@ -117,7 +164,7 @@ function main() {
 
   // No script and not a body-injection event → fail-open (spec-kit behavior).
   process.stderr.write(`dispatcher: skill "${skillName}" has no script for event "${event}"\n`);
-  process.exit(0);
+  exitEnvelopeFallback(envelope, mode);
 }
 
 // ── Output wrapping (context-injection envelopes) ───────────────────────
@@ -146,7 +193,103 @@ function writeStdout(text) {
   }
 }
 
+function isAntigravityEnvelope(envelope) {
+  return Boolean(envelope && ANTIGRAVITY_ENVELOPES.has(envelope));
+}
+
+function exitEnvelopeFallback(envelope, mode) {
+  if (envelope === "antigravity-pre-tool-use") {
+    emitAntigravityPreToolUse("", true, mode);
+  } else if (envelope === "antigravity-stop") {
+    writeStdout(JSON.stringify({ decision: "allow" }) + "\n");
+  } else if (isAntigravityEnvelope(envelope)) {
+    writeStdout("{}\n");
+  }
+  process.exit(0);
+}
+
+function parseGuardVerdict(out) {
+  const trimmed = (out || "").trim();
+  if (!trimmed) return { valid: false, deny: false, record: "", reason: "" };
+  try {
+    const v = JSON.parse(trimmed);
+    if (v && typeof v === "object" && (v.decision === "allow" || v.decision === "warn" || v.decision === "deny")) {
+      return {
+        valid: true,
+        deny: v.decision === "deny",
+        record: typeof v.record === "string" ? v.record : "",
+        reason: typeof v.reason === "string" ? v.reason : "",
+      };
+    }
+  } catch {
+    // Fall through to partial deny check.
+  }
+  if (/"decision"\s*:\s*"deny"/.test(trimmed)) {
+    return { valid: true, deny: true, record: "", reason: "" };
+  }
+  return { valid: false, deny: false, record: "", reason: "" };
+}
+
+function emitAntigravityPreToolUse(stdout, childFailed, mode) {
+  const isEnforce = mode === "enforce";
+  const isUnattended = Boolean(process.env.ADLC_RUN_ID);
+  const d = parseGuardVerdict(stdout);
+
+  // Antigravity workspace PreToolUse fails open on non-zero exit — always emit
+  // explicit protojson decision on stdout and exit 0.
+  if (d.deny && isEnforce) {
+    const reason =
+      "memory-guard deny" +
+      (d.record ? ` [${d.record}]` : "") +
+      (d.reason ? `: ${d.reason}` : "");
+    writeStdout(JSON.stringify({ decision: "deny", reason }) + "\n");
+    return;
+  }
+
+  if (!d.valid || (childFailed && !d.deny)) {
+    const modeNote = isEnforce && isUnattended
+      ? "closed unattended"
+      : isUnattended
+        ? "open log-only"
+        : "open attended";
+    process.stderr.write(`dispatcher: pre_tool_use hook failed: no verdict from guard (fail-${modeNote})\n`);
+    if (isEnforce && isUnattended) {
+      writeStdout(
+        JSON.stringify({
+          decision: "deny",
+          reason: "memory-guard deny [guard-unreachable]: policy guard returned no verdict while unattended (ADLC_RUN_ID set)",
+        }) + "\n",
+      );
+      return;
+    }
+    writeStdout(JSON.stringify({ decision: "allow" }) + "\n");
+    return;
+  }
+
+  if (d.deny) {
+    process.stderr.write(`dispatcher: policy denial (log-only): ${stdout.trim()}\n`);
+  }
+  writeStdout(JSON.stringify({ decision: "allow" }) + "\n");
+}
+
 function writeOutput(text, envelope) {
+  if (envelope === "antigravity-session-start") {
+    if (!text || !text.trim()) {
+      writeStdout("{}\n");
+      return;
+    }
+    writeStdout(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: text } }] }) + "\n");
+    return;
+  }
+  if (envelope === "antigravity-post-tool-use") {
+    // Antigravity PostToolUse only accepts {} or {"overwriteResult": "..."} — no injectSteps.
+    writeStdout("{}\n");
+    return;
+  }
+  if (envelope === "antigravity-stop") {
+    writeStdout(JSON.stringify({ decision: "allow" }) + "\n");
+    return;
+  }
   if (!text) return;
   if (envelope === "suppress") return;
   if (envelope === "hookSpecificOutput") {
@@ -165,8 +308,66 @@ function writeOutput(text, envelope) {
 }
 
 function parseEnvelope(arg) {
-  const valid = new Set(["hookSpecificOutput", "additionalContext", "additional_context", "suppress"]);
+  const valid = new Set([
+    "hookSpecificOutput",
+    "additionalContext",
+    "additional_context",
+    "suppress",
+    ...ANTIGRAVITY_ENVELOPES,
+  ]);
   return arg && valid.has(arg) ? arg : null;
+}
+
+function parseJsonObject(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractAntigravityToolArgs(parsed) {
+  const tc = parsed && parsed.toolCall && typeof parsed.toolCall === "object" ? parsed.toolCall : null;
+  if (!tc) return null;
+  const rawName = typeof tc.name === "string" ? tc.name : "unknown";
+  const args = tc.args && typeof tc.args === "object" ? tc.args : {};
+  const filePath =
+    typeof args.Path === "string" ? args.Path
+      : typeof args.filePath === "string" ? args.filePath
+        : typeof args.file_path === "string" ? args.file_path
+          : typeof args.path === "string" ? args.path
+            : "";
+  const command =
+    typeof args.CommandLine === "string" ? args.CommandLine
+      : typeof args.command === "string" ? args.command
+        : "";
+  return { rawName, filePath, command };
+}
+
+function normalizePayloadForEnvelope(rawPayload, parsedPayload, envelope) {
+  if (envelope === "antigravity-pre-tool-use") {
+    const extracted = extractAntigravityToolArgs(parsedPayload);
+    if (!extracted) return rawPayload;
+    const toolMap = {
+      write_file: "write",
+      edit_file: "edit",
+      run_command: "bash",
+    };
+    return JSON.stringify({
+      tool: toolMap[extracted.rawName] || extracted.rawName,
+      path: extracted.filePath,
+      command: extracted.command,
+      attended: !process.env.ADLC_RUN_ID,
+    });
+  }
+  if (envelope === "antigravity-post-tool-use") {
+    const extracted = extractAntigravityToolArgs(parsedPayload);
+    if (extracted && extracted.filePath && !parsedPayload.path) {
+      return JSON.stringify({ ...parsedPayload, path: extracted.filePath });
+    }
+  }
+  return rawPayload;
 }
 
 // ── Skill resolution ────────────────────────────────────────────────────
@@ -205,6 +406,37 @@ function findSkill(skillsDir, skillName) {
     // ignore scan errors
   }
   return null;
+}
+
+function resolveProjectRoot(parsedPayload, envelope, skillsDirArg) {
+  // Antigravity invokes hook commands with CWD = directory containing hooks.json
+  // (.agents/) while passing the workspace working directory in stdin.cwd.
+  // When stdin.cwd is a subdirectory lacking the skills directory, fall back to
+  // the parent directory of .agents/ if it contains the skills directory.
+  const fallbackRoot = findProjectRoot();
+  if (isAntigravityEnvelope(envelope) && parsedPayload && typeof parsedPayload.cwd === "string" && isAbsolute(parsedPayload.cwd)) {
+    try {
+      if (existsSync(parsedPayload.cwd) && statSync(parsedPayload.cwd).isDirectory()) {
+        const candidateRoot = resolve(parsedPayload.cwd);
+        const candidateSkillsDir = skillsDirArg
+          ? resolve(candidateRoot, skillsDirArg)
+          : findSkillsDir(candidateRoot);
+        if (candidateSkillsDir && existsSync(candidateSkillsDir)) {
+          return candidateRoot;
+        }
+        const fallbackSkillsDir = skillsDirArg
+          ? resolve(fallbackRoot, skillsDirArg)
+          : findSkillsDir(fallbackRoot);
+        if (fallbackSkillsDir && existsSync(fallbackSkillsDir)) {
+          return fallbackRoot;
+        }
+        return candidateRoot;
+      }
+    } catch {
+      // Fall back to dispatcher location below.
+    }
+  }
+  return fallbackRoot;
 }
 
 function findProjectRoot() {

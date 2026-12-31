@@ -293,6 +293,19 @@ export const AGENTS = {
     default_mode: "inline",
     events: true,
   },
+  antigravity: {
+    name: "Antigravity",
+    npx_agent: null,
+    skills_dir: ".agents/skills",
+    global_skills_dir: "~/.gemini/config/skills",
+    // Antigravity loads skills and hooks.json directly (no slash-command dir).
+    commands_dir: null,
+    commands_ext: ".md",
+    args_placeholder: "$ARGUMENTS",
+    format: "markdown",
+    default_mode: "inline",
+    events: true,
+  },
   // ── YAML command agents ──────────────────────────────────────────────
   goose: {
     name: "Goose",
@@ -750,6 +763,32 @@ export const HOOK_AGENTS = {
       "*": "suppress",
       session_start: "hookSpecificOutput",
       user_prompt_submit: "hookSpecificOutput",
+    },
+  },
+  antigravity: {
+    config_file: ".agents/hooks.json",
+    format: "antigravity-json",
+    hook_name: "adlc-skills",
+    canonical_to_native: {
+      session_start: "SessionStart",
+      session_compact: null, // Antigravity hooks.json has no compaction event; do not abuse PreInvocation
+      pre_tool_use: "PreToolUse",
+      post_tool_use: "PostToolUse",
+      session_end: "Stop",
+      user_prompt_submit: null, // PreInvocation fires on every model call, not per user prompt
+      stop: null, // covered by session_end -> Stop (single execution-loop stop hook)
+      // PostToolUse only accepts {} or {"overwriteResult": "..."} — no injectSteps.
+      file_edited: "PostToolUse",
+    },
+    timeout_unit: "s",
+    // Antigravity parses hook stdout strictly with protojson (camelCase).
+    context_envelope: {
+      "*": "suppress",
+      session_start: "antigravity-session-start",
+      pre_tool_use: "antigravity-pre-tool-use",
+      post_tool_use: "antigravity-post-tool-use",
+      file_edited: "antigravity-post-tool-use",
+      session_end: "antigravity-stop",
     },
   },
 };

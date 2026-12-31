@@ -1,9 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, chmodSync, realpathSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { join } from "node:path";
+import { join, delimiter } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 
 import {
   readLocalHooksManifest,
@@ -11,7 +12,12 @@ import {
   resolveHooks,
   installHooks,
   removeHooks,
+  installDispatcher,
+  buildAntigravityCommand,
 } from "../src/hooks.mjs";
+import { getAgent, getHookAgentConfig } from "../src/registry.mjs";
+
+const CLI_BIN = fileURLToPath(new URL("../bin/adlc-cli.mjs", import.meta.url));
 
 const SAMPLE = {
   hooks: {
@@ -576,6 +582,771 @@ console.log("SYSTEM_LEN:" + out.system.length)
       assert.equal(payload.path, "/a/b");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ── Antigravity hooks.json adapter ──────────────────────────────────────
+
+const ANTIGRAVITY_MANIFEST = {
+  hooks: {
+    session_start: [{ skill: "team-boot", timeout: 60 }],
+    session_compact: [{ skill: "team-boot", timeout: 60 }],
+    pre_tool_use: [
+      { skill: "memory-guard", matcher: "write|edit|bash", timeout: 10, mode: "enforce" },
+    ],
+    file_edited: [{ skill: "team-boot", timeout: 10 }],
+    session_end: [{ skill: "team-levelup", timeout: 120 }],
+  },
+};
+
+describe("Hooks: Antigravity (.agents/hooks.json) adapter", () => {
+  it("registers antigravity in AGENTS and HOOK_AGENTS with explicit event mappings", () => {
+    const agent = getAgent("antigravity");
+    assert.ok(agent, "antigravity present in AGENTS");
+    assert.equal(agent.skills_dir, ".agents/skills");
+    assert.equal(agent.events, true);
+
+    const cfg = getHookAgentConfig("antigravity");
+    assert.ok(cfg, "antigravity present in HOOK_AGENTS");
+    assert.equal(cfg.config_file, ".agents/hooks.json");
+    assert.equal(cfg.format, "antigravity-json");
+    assert.equal(cfg.canonical_to_native.session_start, "SessionStart");
+    assert.equal(cfg.canonical_to_native.session_compact, null);
+    assert.equal(cfg.canonical_to_native.pre_tool_use, "PreToolUse");
+    assert.equal(cfg.canonical_to_native.post_tool_use, "PostToolUse");
+    assert.equal(cfg.canonical_to_native.file_edited, "PostToolUse");
+    assert.equal(cfg.canonical_to_native.session_end, "Stop");
+    assert.equal(cfg.timeout_unit, "s");
+  });
+
+  it("installs exact protojson structure under adlc-skills, skips session_compact, and preserves sibling hooks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "adlc-agy-install-"));
+    try {
+      const hooksFile = join(dir, ".agents", "hooks.json");
+      mkdirSync(join(dir, ".agents"), { recursive: true });
+      const sibling = {
+        PostToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "./lint.sh", timeout: 5 }] }],
+      };
+      writeFileSync(hooksFile, JSON.stringify({ "user-lint": sibling }, null, 2) + "\n", "utf-8");
+
+      const cfg = getHookAgentConfig("antigravity");
+      const resolved = resolveHooks(ANTIGRAVITY_MANIFEST, cfg);
+      assert.equal("session_compact" in resolved, false, "session_compact skipped cleanly");
+
+      const result = installHooks("antigravity", dir, resolved, ".agents/skills");
+      assert.equal(result.path, ".agents/hooks.json");
+      assert.equal(result.merged, true);
+
+      const parsed = JSON.parse(readFileSync(hooksFile, "utf-8"));
+      assert.deepEqual(parsed["user-lint"], sibling, "sibling hook preserved");
+
+      const managed = parsed["adlc-skills"];
+      assert.ok(managed, "managed adlc-skills hook present");
+      assert.equal("_adlc_skills_cli" in managed, false, "no unknown protojson marker key");
+      assert.equal(managed.PreInvocation, undefined, "PreInvocation not abused for session_compact");
+
+      // SessionStart: flat list (+5s timeout buffer over dispatcher timeout)
+      assert.equal(managed.SessionStart.length, 1);
+      assert.equal(managed.SessionStart[0].type, "command");
+      assert.equal(managed.SessionStart[0].timeout, 65);
+      assert.match(managed.SessionStart[0].command, /^node dispatcher\.mjs session_start team-boot \.agents\/skills 60 antigravity-session-start$/);
+
+      // PreToolUse: grouped with mapped matcher (+5s timeout buffer)
+      assert.equal(managed.PreToolUse.length, 1);
+      assert.equal(managed.PreToolUse[0].matcher, "write_file|edit_file|run_command");
+      assert.equal(managed.PreToolUse[0].hooks.length, 1);
+      assert.equal(managed.PreToolUse[0].hooks[0].type, "command");
+      assert.equal(managed.PreToolUse[0].hooks[0].timeout, 15);
+      assert.match(managed.PreToolUse[0].hooks[0].command, /pre_tool_use memory-guard \.agents\/skills 10 antigravity-pre-tool-use enforce$/);
+
+      // file_edited -> PostToolUse: grouped with write_file|edit_file (+5s timeout buffer)
+      assert.equal(managed.PostToolUse.length, 1);
+      assert.equal(managed.PostToolUse[0].matcher, "write_file|edit_file");
+      assert.equal(managed.PostToolUse[0].hooks[0].timeout, 15);
+      assert.match(managed.PostToolUse[0].hooks[0].command, /file_edited team-boot \.agents\/skills 10 antigravity-post-tool-use$/);
+
+      // session_end -> Stop: flat list (+5s timeout buffer)
+      assert.equal(managed.Stop.length, 1);
+      assert.equal(managed.Stop[0].type, "command");
+      assert.equal(managed.Stop[0].timeout, 125);
+      assert.match(managed.Stop[0].command, /session_end team-levelup \.agents\/skills 120 antigravity-stop$/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("maps case-insensitive Edit|Write tokens and preserves custom regex matchers unchanged", () => {
+    const dir = mkdtempSync(join(tmpdir(), "adlc-agy-matcher-"));
+    try {
+      const cfg = getHookAgentConfig("antigravity");
+      const manifest = {
+        hooks: {
+          pre_tool_use: [
+            { skill: "guard-a", matcher: "Edit|Write", timeout: 10 },
+            { skill: "guard-b", matcher: "browser_.*", timeout: 10 },
+            { skill: "guard-c", matcher: "^(write|edit)$", timeout: 10 },
+          ],
+        },
+      };
+      const resolved = resolveHooks(manifest, cfg);
+      installHooks("antigravity", dir, resolved, ".agents/skills");
+      const parsed = JSON.parse(readFileSync(join(dir, ".agents/hooks.json"), "utf-8"));
+      assert.equal(parsed["adlc-skills"].PreToolUse[0].matcher, "edit_file|write_file");
+      assert.equal(parsed["adlc-skills"].PreToolUse[1].matcher, "browser_.*");
+      assert.equal(parsed["adlc-skills"].PreToolUse[2].matcher, "^(write|edit)$");
+      assert.match(parsed["adlc-skills"].PreToolUse[0].hooks[0].command, / log-only$/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates command tokens for both POSIX sh -c and Windows cmd /c safety", () => {
+    const cfg = getHookAgentConfig("antigravity");
+    // Safe path with spaces is double-quoted after passing allowlist.
+    const spaced = buildAntigravityCommand("session_start", { skill: "team-boot", timeout: 10 }, ".agents/my skills", cfg);
+    assert.equal(
+      spaced,
+      'node dispatcher.mjs session_start team-boot ".agents/my skills" 10 antigravity-session-start',
+    );
+    // Normal safe path stays unquoted.
+    const normal = buildAntigravityCommand("session_start", { skill: "team-boot", timeout: 10 }, ".agents/skills", cfg);
+    assert.equal(
+      normal,
+      "node dispatcher.mjs session_start team-boot .agents/skills 10 antigravity-session-start",
+    );
+
+    const badTokens = [
+      "bad;touch",
+      "a&b",
+      "a|b",
+      "a^b",
+      "%COMSPEC%",
+      "!PATH!",
+      "$(id)",
+      "`id`",
+      "a\nb",
+      "a\rb",
+      "a\tb",
+      "a'b",
+      'a"b',
+      "a\\b",
+      "a<b",
+      "a>b",
+      "a(b)",
+      "has space",
+    ];
+    for (const bad of badTokens) {
+      assert.throws(
+        () => buildAntigravityCommand("session_start", { skill: bad, timeout: 10 }, ".agents/skills", cfg),
+        /Unsafe Antigravity hook skill/,
+        `expected skill ${JSON.stringify(bad)} to be rejected`,
+      );
+    }
+
+    const badPaths = [
+      ".agents/my;skills",
+      ".agents/%PATH%",
+      ".agents/!VAR!",
+      ".agents/a^b",
+      ".agents/a&b",
+      ".agents/a|b",
+      ".agents/a\\b",
+      ".agents/a'b",
+      '.agents/a"b',
+      ".agents/a$b",
+      ".agents/a`b`",
+      ".agents/a\nb",
+      ".agents/a\rb",
+      ".agents/a<b",
+      ".agents/a>b",
+      ".agents/a(b)",
+    ];
+    for (const bad of badPaths) {
+      assert.throws(
+        () => buildAntigravityCommand("session_start", { skill: "team-boot", timeout: 10 }, bad, cfg),
+        /Unsafe Antigravity hook skillsDir/,
+        `expected skillsDir ${JSON.stringify(bad)} to be rejected`,
+      );
+    }
+  });
+
+  it("accumulates post_tool_use and file_edited under PostToolUse", () => {
+    const dir = mkdtempSync(join(tmpdir(), "adlc-agy-accum-"));
+    try {
+      const cfg = getHookAgentConfig("antigravity");
+      const manifest = {
+        hooks: {
+          post_tool_use: [{ skill: "audit-hook", matcher: "run_command", timeout: 10 }],
+          file_edited: [{ skill: "team-boot", timeout: 15 }],
+        },
+      };
+      const resolved = resolveHooks(manifest, cfg);
+      installHooks("antigravity", dir, resolved, ".agents/skills");
+      const parsed = JSON.parse(readFileSync(join(dir, ".agents/hooks.json"), "utf-8"));
+      const post = parsed["adlc-skills"].PostToolUse;
+      assert.equal(post.length, 2);
+      assert.equal(post[0].matcher, "run_command");
+      assert.match(post[0].hooks[0].command, /post_tool_use audit-hook/);
+      assert.equal(post[1].matcher, "write_file|edit_file");
+      assert.match(post[1].hooks[0].command, /file_edited team-boot/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("is idempotent on re-install and does not duplicate entries", () => {
+    const dir = mkdtempSync(join(tmpdir(), "adlc-agy-idem-"));
+    try {
+      const cfg = getHookAgentConfig("antigravity");
+      const resolved = resolveHooks(ANTIGRAVITY_MANIFEST, cfg);
+      installHooks("antigravity", dir, resolved, ".agents/skills");
+      const first = readFileSync(join(dir, ".agents/hooks.json"), "utf-8");
+      installHooks("antigravity", dir, resolved, ".agents/skills");
+      const second = readFileSync(join(dir, ".agents/hooks.json"), "utf-8");
+      assert.equal(second, first);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("teardown removes only adlc-skills when sibling hooks exist, and deletes file when empty", () => {
+    const dir = mkdtempSync(join(tmpdir(), "adlc-agy-rm-"));
+    try {
+      const hooksFile = join(dir, ".agents", "hooks.json");
+      const cfg = getHookAgentConfig("antigravity");
+      const resolved = resolveHooks(ANTIGRAVITY_MANIFEST, cfg);
+
+      // Case 1: sibling present -> cleaned
+      mkdirSync(join(dir, ".agents"), { recursive: true });
+      writeFileSync(hooksFile, JSON.stringify({ other: { Stop: [] } }, null, 2) + "\n", "utf-8");
+      installHooks("antigravity", dir, resolved, ".agents/skills");
+      const res1 = removeHooks("antigravity", dir);
+      assert.equal(res1.action, "cleaned");
+      assert.equal(existsSync(hooksFile), true);
+      assert.deepEqual(JSON.parse(readFileSync(hooksFile, "utf-8")), { other: { Stop: [] } });
+
+      // Case 2: only adlc-skills present -> deleted
+      rmSync(hooksFile);
+      installHooks("antigravity", dir, resolved, ".agents/skills");
+      const res2 = removeHooks("antigravity", dir);
+      assert.equal(res2.action, "deleted");
+      assert.equal(existsSync(hooksFile), false);
+
+      // Case 3: empty resolved hooks -> removes adlc-skills cleanly
+      installHooks("antigravity", dir, resolved, ".agents/skills");
+      const res3 = installHooks("antigravity", dir, {}, ".agents/skills");
+      assert.equal(res3.action, "deleted");
+      assert.equal(existsSync(hooksFile), false);
+
+      // Case 4: non-empty resolved map whose hookSpec builds empty -> removes adlc-skills
+      installHooks("antigravity", dir, resolved, ".agents/skills");
+      const res4 = installHooks("antigravity", dir, { session_compact: [{ skill: "team-boot", timeout: 60 }] }, ".agents/skills");
+      assert.equal(res4.action, "deleted");
+      assert.equal(existsSync(hooksFile), false);
+
+      // Case 5: only unrelated sibling hooks exist -> no-hooks
+      mkdirSync(join(dir, ".agents"), { recursive: true });
+      writeFileSync(hooksFile, JSON.stringify({ other: { Stop: [] } }, null, 2) + "\n", "utf-8");
+      const res5 = removeHooks("antigravity", dir);
+      assert.equal(res5.action, "no-hooks");
+      assert.deepEqual(JSON.parse(readFileSync(hooksFile, "utf-8")), { other: { Stop: [] } });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves malformed or non-object existing .agents/hooks.json without crashing", () => {
+    const dir = mkdtempSync(join(tmpdir(), "adlc-agy-corrupt-"));
+    try {
+      const hooksFile = join(dir, ".agents", "hooks.json");
+      mkdirSync(join(dir, ".agents"), { recursive: true });
+      writeFileSync(hooksFile, "{ broken json", "utf-8");
+
+      const cfg = getHookAgentConfig("antigravity");
+      const resolved = resolveHooks(ANTIGRAVITY_MANIFEST, cfg);
+      const installRes = installHooks("antigravity", dir, resolved, ".agents/skills");
+      assert.equal(installRes.merged, false);
+      assert.equal(installRes.error, "parse-failed-preserved");
+      assert.equal(readFileSync(hooksFile, "utf-8"), "{ broken json");
+
+      const removeRes = removeHooks("antigravity", dir);
+      assert.equal(removeRes.action, "manual");
+      assert.equal(readFileSync(hooksFile, "utf-8"), "{ broken json");
+
+      // Non-object JSON (array)
+      writeFileSync(hooksFile, "[]", "utf-8");
+      const installArrRes = installHooks("antigravity", dir, resolved, ".agents/skills");
+      assert.equal(installArrRes.merged, false);
+      assert.equal(installArrRes.error, "parse-failed-preserved");
+      assert.equal(readFileSync(hooksFile, "utf-8"), "[]");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Dispatcher: Antigravity runtime contract", () => {
+  function createAgyProject({ bootScript, guardScript, stopScript } = {}) {
+    // realpathSync: macOS tmpdir() is a /var -> /private/var symlink; spawned
+    // process.cwd() and findProjectRoot() resolve to the canonical path.
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "adlc-agy-disp-")));
+    installDispatcher(dir);
+
+    const makeSkill = (name, scriptBody) => {
+      const skillDir = join(dir, ".agents", "skills", name);
+      const scriptDir = join(skillDir, "scripts");
+      mkdirSync(scriptDir, { recursive: true });
+      const scriptPath = join(scriptDir, "run.mjs");
+      writeFileSync(scriptPath, scriptBody, "utf-8");
+      writeFileSync(
+        join(skillDir, "SKILL.md"),
+        `---\nname: ${name}\ndescription: test\nscripts:\n  py: scripts/run.mjs\n---\n# ${name}\n`,
+        "utf-8",
+      );
+    };
+
+    if (bootScript !== undefined) makeSkill("team-boot", bootScript);
+    if (guardScript !== undefined) makeSkill("memory-guard", guardScript);
+    if (stopScript !== undefined) makeSkill("team-levelup", stopScript);
+    return dir;
+  }
+
+  function runAgyDispatcher(projectRoot, args, stdinObj, env = {}, cwdOverride = null) {
+    const childEnv = { ...process.env, ...env };
+    if (!("ADLC_RUN_ID" in env)) delete childEnv.ADLC_RUN_ID;
+    const agentsDir = cwdOverride || join(projectRoot, ".agents");
+    return spawnSync("node", args, {
+      cwd: agentsDir,
+      input: JSON.stringify(stdinObj),
+      encoding: "utf-8",
+      env: childEnv,
+    });
+  }
+
+  it("SessionStart wraps non-empty stdout in strict protojson injectSteps and resolves stdin.cwd from .agents/", () => {
+    const dir = createAgyProject({
+      bootScript: `console.log("<EXTREMELY_IMPORTANT>\\n" + process.cwd() + "\\n</EXTREMELY_IMPORTANT>");\n`,
+    });
+    try {
+      const r = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "session_start", "team-boot", ".agents/skills", "10", "antigravity-session-start"],
+        { hookEventName: "SessionStart", cwd: dir },
+      );
+      assert.equal(r.status, 0);
+      const out = JSON.parse(r.stdout);
+      assert.deepEqual(Object.keys(out), ["injectSteps"]);
+      assert.ok(out.injectSteps[0].systemMessage.systemMessage.includes("<EXTREMELY_IMPORTANT>"));
+      assert.ok(out.injectSteps[0].systemMessage.systemMessage.includes(dir), "script ran with cwd=projectRoot");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("SessionStart returns {} for empty stdout", () => {
+    const dir = createAgyProject({ bootScript: "" });
+    try {
+      const r = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "session_start", "team-boot", ".agents/skills", "10", "antigravity-session-start"],
+        { hookEventName: "SessionStart", cwd: dir },
+      );
+      assert.equal(r.status, 0);
+      assert.deepEqual(JSON.parse(r.stdout), {});
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("SessionStart falls back to parent of .agents/ when stdin.cwd is absent", () => {
+    const dir = createAgyProject({ bootScript: `console.log("cwd=" + process.cwd());\n` });
+    try {
+      const r = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "session_start", "team-boot", ".agents/skills", "10", "antigravity-session-start"],
+        { hookEventName: "SessionStart" },
+      );
+      assert.equal(r.status, 0);
+      const out = JSON.parse(r.stdout);
+      assert.ok(out.injectSteps[0].systemMessage.systemMessage.includes("cwd=" + dir));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("PreToolUse normalizes write_file, edit_file, run_command toolCall payloads", () => {
+    const dir = createAgyProject({
+      guardScript: `
+import { readFileSync, writeFileSync } from "node:fs";
+const input = readFileSync(0, "utf-8");
+writeFileSync(process.env.RECORD_FILE, input);
+console.log(JSON.stringify({ decision: "allow", reason: "", record: "" }));
+`,
+    });
+    try {
+      const rec = join(dir, "rec.json");
+      const cases = [
+        [{ name: "write_file", args: { Path: "/tmp/a.md", Content: "hi" } }, { tool: "write", path: "/tmp/a.md", command: "", attended: true }],
+        [{ name: "edit_file", args: { Path: "/tmp/b.md", Target: "x", Replacement: "y" } }, { tool: "edit", path: "/tmp/b.md", command: "", attended: true }],
+        [{ name: "run_command", args: { CommandLine: "echo hi" } }, { tool: "bash", path: "", command: "echo hi", attended: true }],
+      ];
+      for (const [toolCall, expected] of cases) {
+        const r = runAgyDispatcher(
+          dir,
+          ["dispatcher.mjs", "pre_tool_use", "memory-guard", ".agents/skills", "10", "antigravity-pre-tool-use", "enforce"],
+          { hookEventName: "PreToolUse", cwd: dir, toolCall },
+          { RECORD_FILE: rec },
+        );
+        assert.equal(r.status, 0);
+        assert.deepEqual(JSON.parse(r.stdout), { decision: "allow" });
+        assert.deepEqual(JSON.parse(readFileSync(rec, "utf-8")), expected);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("PreToolUse enforce denies with exit 0 on guard exit-1 deny verdict; log-only allows", () => {
+    const dir = createAgyProject({
+      guardScript: `
+console.log(JSON.stringify({ decision: "deny", reason: "blocked by rule", record: "policies/memory-guard.yml" }));
+process.exit(1);
+`,
+    });
+    try {
+      const enforceRes = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "pre_tool_use", "memory-guard", ".agents/skills", "10", "antigravity-pre-tool-use", "enforce"],
+        { hookEventName: "PreToolUse", cwd: dir, toolCall: { name: "write_file", args: { Path: "secret" } } },
+      );
+      assert.equal(enforceRes.status, 0, "must exit 0 so Antigravity honors deny");
+      const enforceOut = JSON.parse(enforceRes.stdout);
+      assert.equal(enforceOut.decision, "deny");
+      assert.match(enforceOut.reason, /policies\/memory-guard\.yml.*blocked by rule/);
+
+      const logOnlyRes = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "pre_tool_use", "memory-guard", ".agents/skills", "10", "antigravity-pre-tool-use", "log-only"],
+        { hookEventName: "PreToolUse", cwd: dir, toolCall: { name: "write_file", args: { Path: "secret" } } },
+      );
+      assert.equal(logOnlyRes.status, 0);
+      assert.deepEqual(JSON.parse(logOnlyRes.stdout), { decision: "allow" });
+      assert.match(logOnlyRes.stderr, /log-only/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("PreToolUse enforce fails closed unattended (ADLC_RUN_ID set) and fails open attended on crash/missing verdict", () => {
+    const dir = createAgyProject({ guardScript: `process.exit(2);\n` });
+    try {
+      const unattended = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "pre_tool_use", "memory-guard", ".agents/skills", "10", "antigravity-pre-tool-use", "enforce"],
+        { hookEventName: "PreToolUse", cwd: dir, toolCall: { name: "run_command", args: { CommandLine: "ls" } } },
+        { ADLC_RUN_ID: "run-99" },
+      );
+      assert.equal(unattended.status, 0);
+      const uOut = JSON.parse(unattended.stdout);
+      assert.equal(uOut.decision, "deny");
+      assert.match(uOut.reason, /guard-unreachable/);
+
+      const attended = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "pre_tool_use", "memory-guard", ".agents/skills", "10", "antigravity-pre-tool-use", "enforce"],
+        { hookEventName: "PreToolUse", cwd: dir, toolCall: { name: "run_command", args: { CommandLine: "ls" } } },
+      );
+      assert.equal(attended.status, 0);
+      assert.deepEqual(JSON.parse(attended.stdout), { decision: "allow" });
+      assert.match(attended.stderr, /fail-open attended/);
+
+      // Missing skill while unattended + enforce -> also fail closed with exit 0
+      const missingSkill = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "pre_tool_use", "nonexistent-guard", ".agents/skills", "10", "antigravity-pre-tool-use", "enforce"],
+        { hookEventName: "PreToolUse", cwd: dir, toolCall: { name: "run_command", args: { CommandLine: "ls" } } },
+        { ADLC_RUN_ID: "run-99" },
+      );
+      assert.equal(missingSkill.status, 0);
+      assert.equal(JSON.parse(missingSkill.stdout).decision, "deny");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("PostToolUse emits {} even when script prints text (cannot inject nudges)", () => {
+    const dir = createAgyProject({ bootScript: `console.log("[pending-drafts] nudge");\n` });
+    try {
+      const r = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "file_edited", "team-boot", ".agents/skills", "10", "antigravity-post-tool-use"],
+        { hookEventName: "PostToolUse", cwd: dir, toolCall: { name: "write_file", args: { Path: ".adlc/drafts/adr/001.md" } } },
+      );
+      assert.equal(r.status, 0);
+      assert.deepEqual(JSON.parse(r.stdout), {});
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Stop skips script when continuationActive is true and always outputs decision: allow", () => {
+    const dir = createAgyProject({
+      stopScript: `
+import { writeFileSync } from "node:fs";
+writeFileSync(process.env.MARKER_FILE, "ran");
+console.log("arbitrary stdout");
+`,
+    });
+    try {
+      const marker = join(dir, "stop-ran");
+      const r1 = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "session_end", "team-levelup", ".agents/skills", "10", "antigravity-stop"],
+        { hookEventName: "Stop", cwd: dir, continuationActive: true },
+        { MARKER_FILE: marker },
+      );
+      assert.equal(r1.status, 0);
+      assert.deepEqual(JSON.parse(r1.stdout), { decision: "allow" });
+      assert.equal(existsSync(marker), false, "script skipped when continuationActive === true");
+
+      const r2 = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "session_end", "team-levelup", ".agents/skills", "10", "antigravity-stop"],
+        { hookEventName: "Stop", cwd: dir, continuationActive: false },
+        { MARKER_FILE: marker },
+      );
+      assert.equal(r2.status, 0);
+      assert.deepEqual(JSON.parse(r2.stdout), { decision: "allow" });
+      assert.equal(existsSync(marker), true, "script ran when continuationActive === false");
+
+      // Omitted continuationActive also runs script and emits decision: allow.
+      rmSync(marker);
+      const r3 = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "session_end", "team-levelup", ".agents/skills", "10", "antigravity-stop"],
+        { hookEventName: "Stop", cwd: dir },
+        { MARKER_FILE: marker },
+      );
+      assert.equal(r3.status, 0);
+      assert.deepEqual(JSON.parse(r3.stdout), { decision: "allow" });
+      assert.equal(existsSync(marker), true, "script ran when continuationActive omitted");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("PreToolUse fails closed unattended on invalid JSON or missing toolCall without invoking guard", () => {
+    const dir = createAgyProject({
+      guardScript: `
+import { writeFileSync } from "node:fs";
+writeFileSync(process.env.CALLED_FILE, "called");
+console.log(JSON.stringify({ decision: "allow", reason: "", record: "" }));
+`,
+    });
+    try {
+      const called = join(dir, "called");
+      const runRaw = (raw, env = {}) => {
+        const childEnv = { ...process.env, ...env };
+        if (!("ADLC_RUN_ID" in env)) delete childEnv.ADLC_RUN_ID;
+        return spawnSync(
+          "node",
+          ["dispatcher.mjs", "pre_tool_use", "memory-guard", ".agents/skills", "10", "antigravity-pre-tool-use", "enforce"],
+          { cwd: join(dir, ".agents"), input: raw, encoding: "utf-8", env: childEnv },
+        );
+      };
+
+      for (const bad of ["{not-json", JSON.stringify({ cwd: dir }), JSON.stringify({ cwd: dir, toolCall: {} }), JSON.stringify({ cwd: dir, toolCall: { name: "" } })]) {
+        const u = runRaw(bad, { ADLC_RUN_ID: "run-99", CALLED_FILE: called });
+        assert.equal(u.status, 0);
+        assert.equal(JSON.parse(u.stdout).decision, "deny", `expected deny for ${bad}`);
+        assert.equal(existsSync(called), false, `guard must not run for ${bad}`);
+      }
+
+      const attended = runRaw("{not-json", { CALLED_FILE: called });
+      assert.equal(attended.status, 0);
+      assert.deepEqual(JSON.parse(attended.stdout), { decision: "allow" });
+      assert.equal(existsSync(called), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("PreToolUse handles ETIMEDOUT, malformed stdout, exit-1-with-allow, log-only unattended crash, and omitted mode", () => {
+    const dir = createAgyProject({
+      guardScript: `
+const scenario = process.env.SCENARIO;
+if (scenario === "timeout") { setTimeout(() => {}, 5000); }
+else if (scenario === "malformed") { console.log("not json output"); }
+else if (scenario === "exit1-allow") { console.log(JSON.stringify({ decision: "allow", reason: "", record: "" })); process.exit(1); }
+else if (scenario === "crash") { process.exit(2); }
+else if (scenario === "deny") { console.log(JSON.stringify({ decision: "deny", reason: "nope", record: "r" })); process.exit(1); }
+`,
+    });
+    try {
+      const payload = { hookEventName: "PreToolUse", cwd: dir, toolCall: { name: "run_command", args: { CommandLine: "ls" } } };
+
+      const timedOut = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "pre_tool_use", "memory-guard", ".agents/skills", "1", "antigravity-pre-tool-use", "enforce"],
+        payload,
+        { ADLC_RUN_ID: "run-99", SCENARIO: "timeout" },
+      );
+      assert.equal(timedOut.status, 0);
+      assert.equal(JSON.parse(timedOut.stdout).decision, "deny");
+      assert.match(JSON.parse(timedOut.stdout).reason, /guard-unreachable/);
+
+      const malformed = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "pre_tool_use", "memory-guard", ".agents/skills", "10", "antigravity-pre-tool-use", "enforce"],
+        payload,
+        { ADLC_RUN_ID: "run-99", SCENARIO: "malformed" },
+      );
+      assert.equal(malformed.status, 0);
+      assert.equal(JSON.parse(malformed.stdout).decision, "deny");
+
+      const exit1Allow = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "pre_tool_use", "memory-guard", ".agents/skills", "10", "antigravity-pre-tool-use", "enforce"],
+        payload,
+        { ADLC_RUN_ID: "run-99", SCENARIO: "exit1-allow" },
+      );
+      assert.equal(exit1Allow.status, 0);
+      assert.equal(JSON.parse(exit1Allow.stdout).decision, "deny");
+
+      const logOnlyCrash = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "pre_tool_use", "memory-guard", ".agents/skills", "10", "antigravity-pre-tool-use", "log-only"],
+        payload,
+        { ADLC_RUN_ID: "run-99", SCENARIO: "crash" },
+      );
+      assert.equal(logOnlyCrash.status, 0);
+      assert.deepEqual(JSON.parse(logOnlyCrash.stdout), { decision: "allow" });
+      assert.match(logOnlyCrash.stderr, /fail-open log-only/);
+      assert.doesNotMatch(logOnlyCrash.stderr, /fail-closed/);
+
+      // Omitted mode arg defaults to log-only (does not block on deny verdict).
+      const omittedMode = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "pre_tool_use", "memory-guard", ".agents/skills", "10", "antigravity-pre-tool-use"],
+        payload,
+        { SCENARIO: "deny" },
+      );
+      assert.equal(omittedMode.status, 0);
+      assert.deepEqual(JSON.parse(omittedMode.stdout), { decision: "allow" });
+      assert.match(omittedMode.stderr, /log-only/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("SessionStart falls back to parent of .agents/ when stdin.cwd is a subdirectory lacking skills dir", () => {
+    const dir = createAgyProject({ bootScript: `console.log("root=" + process.cwd());\n` });
+    try {
+      const subDir = join(dir, "packages", "app");
+      mkdirSync(subDir, { recursive: true });
+      const r = runAgyDispatcher(
+        dir,
+        ["dispatcher.mjs", "session_start", "team-boot", ".agents/skills", "10", "antigravity-session-start"],
+        { hookEventName: "SessionStart", cwd: subDir },
+      );
+      assert.equal(r.status, 0);
+      const out = JSON.parse(r.stdout);
+      assert.ok(out.injectSteps[0].systemMessage.systemMessage.includes("root=" + dir));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("CLI: skills add | update | remove -a antigravity (commands_dir: null)", () => {
+  it("installs, updates, and removes .agents/hooks.json without requiring commands_dir", () => {
+    const root = mkdtempSync(join(tmpdir(), "adlc-agy-cli-"));
+    try {
+      const src = join(root, "fixture-src");
+      const proj = join(root, "proj");
+      const binDir = join(root, "bin");
+      mkdirSync(join(src, "skills", "team-boot"), { recursive: true });
+      mkdirSync(proj, { recursive: true });
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(
+        join(src, "skills", "team-boot", "SKILL.md"),
+        "---\nname: team-boot\ndescription: boot skill\n---\n# team-boot\n",
+        "utf-8",
+      );
+      writeFileSync(
+        join(src, ".hooks.json"),
+        JSON.stringify({ hooks: { session_start: [{ skill: "team-boot", timeout: 30 }] } }, null, 2) + "\n",
+        "utf-8",
+      );
+
+      // Stub npx copies the fixture skills dir into .agents/skills.
+      const stubBody = `const { cpSync, mkdirSync } = require("node:fs");
+const { join } = require("node:path");
+mkdirSync(join(process.cwd(), ".agents", "skills"), { recursive: true });
+cpSync(${JSON.stringify(join(src, "skills"))}, join(process.cwd(), ".agents", "skills"), { recursive: true });
+`;
+      if (process.platform === "win32") {
+        // spawnNpxSync runs via cmd.exe on Windows, which skips extensionless shebangs.
+        const stubJs = join(binDir, "npx-stub.cjs");
+        writeFileSync(stubJs, stubBody, "utf-8");
+        writeFileSync(join(binDir, "npx.cmd"), `@echo off\r\n"${process.execPath}" "${stubJs}" %*\r\n`, "utf-8");
+      } else {
+        const npxStub = join(binDir, "npx");
+        writeFileSync(npxStub, `#!/usr/bin/env node\n${stubBody}`, "utf-8");
+        chmodSync(npxStub, 0o755);
+      }
+      const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH || ""}` };
+
+      // add
+      const addRes = spawnSync(process.execPath, [CLI_BIN, "skills", "add", src, "-a", "antigravity"], {
+        cwd: proj,
+        env,
+        encoding: "utf-8",
+      });
+      assert.equal(addRes.status, 0, addRes.stderr + addRes.stdout);
+      const hooksFile = join(proj, ".agents", "hooks.json");
+      const dispatcherFile = join(proj, ".agents", "dispatcher.mjs");
+      assert.equal(existsSync(hooksFile), true);
+      assert.equal(existsSync(dispatcherFile), true);
+      const initialHooks = JSON.parse(readFileSync(hooksFile, "utf-8"));
+      assert.equal(initialHooks["adlc-skills"].SessionStart[0].timeout, 35);
+
+      // update (preserves sibling hook, regenerates adlc-skills)
+      initialHooks["user-sibling"] = { Stop: [] };
+      initialHooks["adlc-skills"].SessionStart[0].timeout = 999;
+      writeFileSync(hooksFile, JSON.stringify(initialHooks, null, 2) + "\n", "utf-8");
+      const updRes = spawnSync(process.execPath, [CLI_BIN, "skills", "update", "-a", "antigravity"], {
+        cwd: proj,
+        env,
+        encoding: "utf-8",
+      });
+      assert.equal(updRes.status, 0, updRes.stderr + updRes.stdout);
+      const updatedHooks = JSON.parse(readFileSync(hooksFile, "utf-8"));
+      assert.deepEqual(updatedHooks["user-sibling"], { Stop: [] });
+      assert.equal(updatedHooks["adlc-skills"].SessionStart[0].timeout, 35);
+
+      // remove (cleans only adlc-skills, preserves sibling)
+      const rmRes1 = spawnSync(process.execPath, [CLI_BIN, "skills", "remove", "-a", "antigravity"], {
+        cwd: proj,
+        env,
+        encoding: "utf-8",
+      });
+      assert.equal(rmRes1.status, 0, rmRes1.stderr + rmRes1.stdout);
+      assert.equal(existsSync(hooksFile), true);
+      assert.deepEqual(JSON.parse(readFileSync(hooksFile, "utf-8")), { "user-sibling": { Stop: [] } });
+
+      // remove when only adlc-skills exists -> deletes file
+      writeFileSync(hooksFile, JSON.stringify({ "adlc-skills": initialHooks["adlc-skills"] }, null, 2) + "\n", "utf-8");
+      const rmRes2 = spawnSync(process.execPath, [CLI_BIN, "skills", "remove", "-a", "antigravity"], {
+        cwd: proj,
+        env,
+        encoding: "utf-8",
+      });
+      assert.equal(rmRes2.status, 0, rmRes2.stderr + rmRes2.stdout);
+      assert.equal(existsSync(hooksFile), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
