@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, chmodSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, chmodSync, realpathSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join, delimiter } from "node:path";
 import { tmpdir } from "node:os";
@@ -888,7 +888,9 @@ describe("Hooks: Antigravity (.agents/hooks.json) adapter", () => {
 
 describe("Dispatcher: Antigravity runtime contract", () => {
   function createAgyProject({ bootScript, guardScript, stopScript } = {}) {
-    const dir = mkdtempSync(join(tmpdir(), "adlc-agy-disp-"));
+    // realpathSync: macOS tmpdir() is a /var -> /private/var symlink; spawned
+    // process.cwd() and findProjectRoot() resolve to the canonical path.
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "adlc-agy-disp-")));
     installDispatcher(dir);
 
     const makeSkill = (name, scriptBody) => {
